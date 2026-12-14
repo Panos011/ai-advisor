@@ -375,6 +375,10 @@ class Settings:
     # sent to the LLM. A separate ceiling keeps long-tail recall improvements
     # from turning into unbounded prompt cost or latency.
     max_rank_k: int = _int_env("MAX_RANK_K", 24)
+    # Constructor-only experiment switches. Neither a public request nor a
+    # deployment environment variable can enable an unverified model path.
+    workflow_rank_format: Literal["baseline", "refs", "compact"] = "baseline"
+    concise_architect: bool = False
     # Reasoning effort for the chat model. Only relevant for reasoning models;
     # gpt-5.4-mini is a fast non-reasoning model, so this is off by default and the
     # parameter is omitted entirely. Opt in with REASONING_EFFORT=low/medium/high
@@ -5336,87 +5340,108 @@ PLANNER_DECISION_SCHEMA = {
     "additionalProperties": False,
 }
 
-RANK_SELECTION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "intent": {
-            "type": "object",
-            "properties": {
-                "goal": {"type": "string"},
-                "inputs": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-                "outputs": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-                "requirements": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "statement": {"type": "string"},
-                            "importance": {
-                                "type": "string",
-                                "enum": ["required", "preferred"],
-                            },
-                        },
-                        "required": ["id", "statement", "importance"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["goal", "inputs", "outputs", "requirements"],
-            "additionalProperties": False,
-        },
-        "selected": {
-            "type": "array",
-            "items": {
+def _rank_selection_schema(checks: str, req: str, refs: str) -> dict[str, Any]:
+    """Same required fields and enums for both model wire formats."""
+    return {
+        "type": "object",
+        "properties": {
+            "intent": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "integer"},
-                    "reason": {"type": "string"},
-                    "tradeoff": {"type": "string"},
-                    "best_for": {"type": "string"},
-                    "requirement_assessments": {
+                    "goal": {"type": "string"},
+                    "inputs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "outputs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "requirements": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "requirement_id": {"type": "string"},
-                                "status": {
+                                "id": {"type": "string"},
+                                "statement": {"type": "string"},
+                                "importance": {
                                     "type": "string",
-                                    "enum": [
-                                        "supported", "partial",
-                                        "unsupported", "unknown",
-                                    ],
-                                },
-                                "evidence_claim_ids": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
+                                    "enum": ["required", "preferred"],
                                 },
                             },
-                            "required": [
-                                "requirement_id", "status",
-                                "evidence_claim_ids",
-                            ],
+                            "required": ["id", "statement", "importance"],
                             "additionalProperties": False,
                         },
                     },
                 },
-                "required": [
-                    "id", "reason", "tradeoff", "best_for",
-                    "requirement_assessments",
-                ],
+                "required": ["goal", "inputs", "outputs", "requirements"],
                 "additionalProperties": False,
             },
+            "selected": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "reason": {"type": "string"},
+                        "tradeoff": {"type": "string"},
+                        "best_for": {"type": "string"},
+                        checks: {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    req: {"type": "string"},
+                                    "status": {
+                                        "type": "string",
+                                        "enum": [
+                                            "supported", "partial",
+                                            "unsupported", "unknown",
+                                        ],
+                                    },
+                                    refs: {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": [
+                                    req, "status", refs,
+                                ],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": [
+                        "id", "reason", "tradeoff", "best_for",
+                        checks,
+                    ],
+                    "additionalProperties": False,
+                },
+            },
         },
-    },
-    "required": ["intent", "selected"],
-    "additionalProperties": False,
-}
+        "required": ["intent", "selected"],
+        "additionalProperties": False,
+    }
+
+
+RANK_SELECTION_SCHEMA = _rank_selection_schema(
+    "requirement_assessments", "requirement_id", "evidence_claim_ids"
+)
+WORKFLOW_RANK_SCHEMA = _rank_selection_schema("checks", "req", "refs")
+
+
+def _rank_checks(item: dict[str, Any], compact: bool) -> Any:
+    # The non-strict JSON fallback may still send the original field names.
+    if not compact or "checks" not in item:
+        return item.get("requirement_assessments")
+    checks = item.pop("checks")
+    if not isinstance(checks, list):
+        return []
+    return [
+        {"requirement_id": check.get("req"), "status": check.get("status"),
+         "evidence_claim_ids": check.get("refs")}
+        for check in checks if isinstance(check, dict)
+    ]
 
 CLARIFY_SCHEMA = {
     "type": "object",
@@ -5627,6 +5652,21 @@ WORKFLOW_ARCHITECT_SYSTEM = (
     "(workstreams) each with a focus_goal and ordered steps.\n"
     "- At most 2 candidates and 10 steps total. Return ONLY valid JSON matching the "
     "schema."
+)
+
+
+CONCISE_ARCHITECT_SYSTEM = (
+    "As an operations consultant, design a repeatable business process from the full "
+    "goal and baseline. Propose up to TWO genuinely distinct strategies, at most 10 "
+    "steps total. Never name products. Preserve EVERY action and constraint, necessary "
+    "human decisions, owners, approvals, destinations and existing-system updates. "
+    "State domain, complexity and assumptions. Give each strategy a short id, title, "
+    "one-line rationale and workstreams with focus_goal and ordered steps. "
+    "Use short verb-object labels, concrete actions, kind, needed capability_ids "
+    "(e.g. text_generation, publishing_scheduling) and precise input/output noun phrases. "
+    "Use input \"@prev\" only for the exact entire output of the preceding step in the "
+    "same workstream; otherwise specify all inputs. Cut repetition, never coverage. "
+    "Return ONLY schema-matching JSON."
 )
 
 
@@ -5951,7 +5991,8 @@ class RecommendationService:
         # pre_routed=False so it still behaves conversationally on its own.
         self.metrics.increment("recommend_requests")
         workflow_rank = (
-            not pre_routed and mode == "stack"
+            self.settings.workflow_rank_format in ("refs", "compact")
+            and not pre_routed and mode == "stack"
             and q.startswith("Recommend tools specifically for the ")
             and " stage. Required job: " in q and ". Workflow outcome: " in q
         )
@@ -6330,7 +6371,7 @@ class RecommendationService:
             f"{retrieve_k}:{self.settings.rank_k}:{effective_final_k}:{mode}:{filter_key}:{retrieval_query}"
         )
         if workflow_rank:
-            cache_key = "workflow-refs-v1:" + cache_key
+            cache_key = f"workflow-{self.settings.workflow_rank_format}-v1:" + cache_key
         # Personalization changes the result (owned/avoid tools excluded, ranker
         # tailored to the user's stack), so it MUST be part of the cache key —
         # otherwise two users with different stacks would collide on the same
@@ -8249,11 +8290,13 @@ class RecommendationService:
                 user = f"Goal: {goal}"
                 if baseline:
                     user += f"\n\nBaseline step outline:\n{baseline}"
+                system = (CONCISE_ARCHITECT_SYSTEM if self.settings.concise_architect
+                          else WORKFLOW_ARCHITECT_SYSTEM)
                 resp = self._chat_create(
                     _operation="workflow_architect",
                     model=self.settings.chat_model,
                     messages=[
-                        {"role": "system", "content": WORKFLOW_ARCHITECT_SYSTEM},
+                        {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
                     temperature=0.2,
@@ -8280,11 +8323,24 @@ class RecommendationService:
                 if isinstance(item, str) and str(item).strip()
             ][:count]
 
-        def _steps(value: Any) -> list[dict[str, Any]]:
+        def _steps(value: Any) -> list[dict[str, Any]] | None:
             steps = []
+            previous_output = ""
             for raw in (value or [])[:10]:
                 if not isinstance(raw, dict):
+                    previous_output = ""
                     continue
+                material = _text(raw.get("input"), 160)
+                output = _text(raw.get("output"), 160)
+                if self.settings.concise_architect:
+                    # A reference is only meaningful within the same ordered
+                    # job. Never silently drop a step or substitute a partial
+                    # input if a reference is malformed.
+                    if material == "@prev" and previous_output:
+                        material = previous_output
+                    if re.search(r"@prev\b", f"{material} {output}", re.IGNORECASE):
+                        return None
+                previous_output = output
                 steps.append({
                     "label": _text(raw.get("label"), 80),
                     "action": _text(raw.get("action"), 200),
@@ -8292,8 +8348,8 @@ class RecommendationService:
                         "research", "create", "repurpose", "review",
                         "publish", "automate", "measure",
                     ) else None,
-                    "input": _text(raw.get("input"), 160),
-                    "output": _text(raw.get("output"), 160),
+                    "input": material,
+                    "output": output,
                     "capability_ids": _str_list(raw.get("capability_ids"), 8, 60),
                 })
             return steps
@@ -8306,10 +8362,14 @@ class RecommendationService:
             for job in (raw.get("jobs") or [])[:6]:
                 if not isinstance(job, dict) or not str(job.get("label") or "").strip():
                     continue
+                steps = _steps(job.get("steps"))
+                if steps is None:
+                    jobs = []
+                    break
                 jobs.append({
                     "label": _text(job.get("label"), 80),
                     "focus_goal": _text(job.get("focus_goal"), 200),
-                    "steps": _steps(job.get("steps")),
+                    "steps": steps,
                 })
             if not jobs:
                 continue
@@ -8600,6 +8660,20 @@ class RecommendationService:
             if mode == MODE_ONE_BEST
             else f"Select up to {final_k} tools (fewer is fine if only a few truly fit)."
         )
+        compact = workflow_rank and self.settings.workflow_rank_format == "compact"
+        if compact:
+            mode_rules += (
+                "\nUse one concrete sentence for the reason and a specific short limitation "
+                "for the tradeoff. Avoid repeating the task. Include every relevant choice "
+                "and every requirement check; req is the requirement ID and refs are exact "
+                "evidence claim IDs for this tool only."
+            )
+        checks_example = (
+            '"checks":[{"req":"r1","status":"supported","refs":["<exact supplied claim id>"]}]}]}'
+            if compact else
+            '"requirement_assessments":[{"requirement_id":"r1",'
+            '"status":"supported","evidence_claim_ids":["<exact supplied claim id>"]}]}]}'
+        )
         try:
             _rank_started = time.perf_counter()
             with self.metrics.timer("openai.rank_ms"):
@@ -8656,8 +8730,7 @@ class RecommendationService:
                                 '"importance":"required"}]},'
                                 '"selected":[{"id":<integer>,"reason":"<one or two sentences>",'
                                 '"tradeoff":"<short limitation>","best_for":"<max 8 words>",'
-                                '"requirement_assessments":[{"requirement_id":"r1",'
-                                '"status":"supported","evidence_claim_ids":["<exact supplied claim id>"]}]}]}'
+                                f"{checks_example}"
                             ),
                         },
                         {
@@ -8666,12 +8739,15 @@ class RecommendationService:
                                 f"User need: {q}\n"
                                 f"{personalization_block}\n"
                                 f"{select_instruction} Choose from these candidates:\n"
-                                f"{json.dumps(prompt_candidates, ensure_ascii=False)}"
+                                f"{json.dumps(prompt_candidates, ensure_ascii=False, separators=(',', ':') if compact else None)}"
                             ),
                         },
                     ],
                     temperature=0.2,
-                    response_format=self._structured_format("rank_selection", RANK_SELECTION_SCHEMA),
+                    response_format=self._structured_format(
+                        "workflow_rank" if compact else "rank_selection",
+                        WORKFLOW_RANK_SCHEMA if compact else RANK_SELECTION_SCHEMA,
+                    ),
                 )
             data = json.loads(resp.choices[0].message.content)
             selected = data.get("selected", [])
@@ -8693,7 +8769,7 @@ class RecommendationService:
                         continue
                     item = dict(raw)
                     assessments = validated_requirement_assessments(
-                        raw.get("requirement_assessments"), intent, candidate,
+                        _rank_checks(item, compact), intent, candidate,
                         claim_refs=refs.get(selected_id, {}) if workflow_rank else None,
                     )
                     item["requirement_assessments"] = assessments
@@ -8728,10 +8804,10 @@ class RecommendationService:
                             self.metrics.increment("grounded_assessments_with_evidence")
             elif workflow_rank and isinstance(selected, list):
                 # Without validated requirements there can be no grounded evidence.
-                selected = [
-                    {**item, "requirement_assessments": []}
-                    for item in selected if isinstance(item, dict)
-                ]
+                selected = [dict(item) for item in selected if isinstance(item, dict)]
+                for item in selected:
+                    item.pop("checks", None)
+                    item["requirement_assessments"] = []
             logger.info(
                 "TIMING rank LLM call: %.0f ms (%d candidates in, %d selected, model=%s)",
                 (time.perf_counter() - _rank_started) * 1000.0,

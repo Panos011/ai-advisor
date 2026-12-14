@@ -156,6 +156,25 @@ Add a case whenever you fix a routing bug: it turns a one-off regex patch into a
 permanent regression check, which is the safe way to migrate routing off the
 regex gates and onto the planner over time.
 
+### Isolated workflow latency comparison
+
+Run `python eval_workflow_latency.py` with the test interpreter and
+`tiktoken` installed (the first run may download the public o200k_base
+vocabulary). This uses the local catalogue, fixed candidate pools and synthetic
+responses; it checks exact normalized ranking and strategy equality. The counts
+are message content and replay JSON tokens, not live latency or model quality.
+
+For a paid model-only comparison, use a dedicated non-production key in
+`WORKFLOW_EVAL_OPENAI_API_KEY` and explicitly pass `--live`. The comparison
+uses three synthetic tasks, each with three ranking variants (original,
+short references, compact checks) and two strategy variants. It does not
+call the hosted Advisor, Firebase or user accounts. It is not a release gate.
+Review changes to selected tools, grounded evidence, required actions, approvals
+and handoffs before comparing timing. Reject degraded or incomplete results.
+Repeat to assess model variability; end-to-end timing still requires a separate
+isolated app evaluation. Do not turn on the constructor-only settings in serving
+code based on these probes alone.
+
 ### A/B experiments ('experiment.sh')
 './experiment.sh' deploys the current working tree — uncommitted changes and all
 — to a **separate**, scale-to-zero Cloud Run service, 'commai-advisor-exp', then

@@ -3853,6 +3853,7 @@ class GroundedRequirementTests(unittest.TestCase):
 
     def test_workflow_refs_do_not_affect_ordinary_rank_cache_or_prompts(self):
         svc = make_service(RecordingClient())
+        svc.settings = dataclasses.replace(svc.settings, workflow_rank_format="refs")
         svc.store.meta[0]["Categories"] = "workflow automation | marketing | writing"
         query = ("Recommend tools specifically for the Draft stage. Required job: "
                  "Draft blog posts. Workflow outcome: Write an article.")
