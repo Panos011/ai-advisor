@@ -314,6 +314,9 @@ def emit_progress(stage: str) -> None:
 
 # === Settings ===
 
+import gzip
+import hashlib
+import zlib
 import os
 from dataclasses import dataclass
 
@@ -1341,7 +1344,7 @@ def load_tool_store(settings: Settings) -> ToolStore:
 
     # Warm the per-tool token/flag cache once at startup so the first request does
     # not pay the full 2.2k-tool tokenization cost.
-    _search_index(meta)
+    _search_index(meta, warm_path=settings.meta_path)
     logger.info("Loaded %s tools from %s", len(meta), settings.index_path)
     return ToolStore(
         index=index,
@@ -4721,7 +4724,51 @@ def _compute_search_tokens(meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _search_index(meta_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+_SEARCH_SETS = ("name_items", "category_items", "description_items", "text_set", "blob_tokens")
+
+
+def _search_cache_path(meta_path: str) -> str:
+    # The data is baked into the image, not downloaded at runtime. Only
+    # accept a cache from the exact catalogue and search implementation.
+    digest = hashlib.sha256()
+    for path in (meta_path, __file__, os.path.join(os.path.dirname(__file__), "claims.py")):
+        with open(path, "rb") as source:
+            digest.update(hashlib.file_digest(source, "sha256").digest())
+    return f"{meta_path}.{digest.hexdigest()}.search.gz"
+
+
+def build_search_cache(meta_path: str) -> None:
+    """Image build step. Plain JSON, no executable deserialization or API key."""
+    with open(meta_path, encoding="utf-8") as source, gzip.open(
+        _search_cache_path(meta_path), "wt", encoding="utf-8", compresslevel=3
+    ) as target:
+        for line in source:
+            row = _compute_search_tokens(json.loads(line))
+            target.write(json.dumps(row, default=sorted, separators=(",", ":")) + "\n")
+
+
+def _load_search_cache(meta_path: str, count: int) -> list[dict[str, Any]] | None:
+    try:
+        with gzip.open(_search_cache_path(meta_path), "rt", encoding="utf-8") as source:
+            rows = []
+            for line in source:
+                row = json.loads(line)
+                for field in _SEARCH_SETS:
+                    row[field] = set(row[field])
+                rows.append(row)
+            if len(rows) == count:
+                return rows
+    except FileNotFoundError:
+        return None
+    except (OSError, EOFError, ValueError, TypeError, KeyError, zlib.error):
+        pass
+    logger.warning("Invalid precomputed search data; rebuilding from catalogue.")
+    return None
+
+
+def _search_index(
+    meta_rows: list[dict[str, Any]], *, warm_path: str | None = None
+) -> list[dict[str, Any]]:
     """Per-tool tokens/flags computed once and cached by row-list identity, so the
     keyword and coding-rescue scans stop re-running regex over every tool on every
     request (the dominant per-request CPU cost on a throttled instance)."""
@@ -4731,7 +4778,11 @@ def _search_index(meta_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # alive (so its id can't be reused) and guards against id() collisions after GC.
     if entry is not None and entry[0] is meta_rows:
         return entry[1]
-    index = [_compute_search_tokens(meta) for meta in meta_rows]
+    index = _load_search_cache(warm_path, len(meta_rows)) if warm_path else None
+    if index is None:
+        index = [_compute_search_tokens(meta) for meta in meta_rows]
+    elif warm_path:
+        logger.info("Loaded precomputed search data for %d tools", len(index))
     if len(_SEARCH_INDEX_CACHE) > 8:
         _SEARCH_INDEX_CACHE.clear()
     _SEARCH_INDEX_CACHE[key] = (meta_rows, index)

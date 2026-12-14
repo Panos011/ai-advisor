@@ -13,6 +13,7 @@ RUN pip install --upgrade pip \
 
 COPY api.py claims.py ./
 COPY index ./index
+RUN python -c "import api; api.build_search_cache('index/meta.jsonl')"
 
 EXPOSE 8080
 
