@@ -4545,6 +4545,8 @@ def validated_requirement_assessments(
     raw_value: Any,
     intent: dict[str, Any] | None,
     candidate: dict[str, Any],
+    *,
+    claim_refs: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Bind assessments to exact claims; invented evidence becomes Unknown."""
     if not intent:
@@ -4582,6 +4584,9 @@ def validated_requirement_assessments(
         seen: set[str] = set()
         for claim_id in evidence_ids[:3]:
             key = str(claim_id or "")
+            if claim_refs is not None:
+                # Only references actually shown for THIS tool are valid.
+                key = claim_refs.get(key, "")
             claim = claim_lookup.get(key)
             if not claim or key in seen:
                 continue
@@ -5945,6 +5950,11 @@ class RecommendationService:
         # straight to retrieval + ranking. The standalone /recommend endpoint leaves
         # pre_routed=False so it still behaves conversationally on its own.
         self.metrics.increment("recommend_requests")
+        workflow_rank = (
+            not pre_routed and mode == "stack"
+            and q.startswith("Recommend tools specifically for the ")
+            and " stage. Required job: " in q and ". Workflow outcome: " in q
+        )
         mode = normalize_mode(mode)
         personalization = normalize_user_context(user_context)
         if personalization:
@@ -6319,6 +6329,8 @@ class RecommendationService:
             f"{TEXT_FORMAT_VERSION}:{self.settings.emb_model}:{self.settings.chat_model}:"
             f"{retrieve_k}:{self.settings.rank_k}:{effective_final_k}:{mode}:{filter_key}:{retrieval_query}"
         )
+        if workflow_rank:
+            cache_key = "workflow-refs-v1:" + cache_key
         # Personalization changes the result (owned/avoid tools excluded, ranker
         # tailored to the user's stack), so it MUST be part of the cache key —
         # otherwise two users with different stacks would collide on the same
@@ -6750,7 +6762,8 @@ class RecommendationService:
 
         emit_progress("ranking")
         selected, advisor_intent = self._rank_with_llm(
-            retrieval_query, candidates, effective_final_k, mode=mode, personalization=personalization
+            retrieval_query, candidates, effective_final_k, mode=mode,
+            personalization=personalization, workflow_rank=workflow_rank,
         )
         final_hits = self._selected_hits(
             selected,
@@ -8563,6 +8576,8 @@ class RecommendationService:
         final_k: int,
         mode: str = "balanced",
         personalization: dict[str, Any] | None = None,
+        *,
+        workflow_rank: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         mode = normalize_mode(mode)
         personalization_block = personalization_prompt_block(personalization)
@@ -8588,6 +8603,20 @@ class RecommendationService:
         try:
             _rank_started = time.perf_counter()
             with self.metrics.timer("openai.rank_ms"):
+                prompt_candidates = [compact_rank_candidate(c) for c in candidates]
+                # Shorten only identifiers in the model's private wire format.
+                # Keep every quote, assessment and ranking rule. References are
+                # unique across the request and never cached or returned.
+                refs: dict[int, dict[str, str]] = {}
+                if workflow_rank:
+                    counter = 0
+                    for tool in prompt_candidates:
+                        lookup = refs.setdefault(tool["id"], {})
+                        for claim in tool["evidence_claims"]:
+                            counter += 1
+                            ref = f"c{counter}"
+                            lookup[ref] = claim["id"]
+                            claim["id"] = ref
                 resp = self._chat_create(
                     _operation="rank",
                     model=self.settings.chat_model,
@@ -8637,7 +8666,7 @@ class RecommendationService:
                                 f"User need: {q}\n"
                                 f"{personalization_block}\n"
                                 f"{select_instruction} Choose from these candidates:\n"
-                                f"{json.dumps([compact_rank_candidate(c) for c in candidates], ensure_ascii=False)}"
+                                f"{json.dumps(prompt_candidates, ensure_ascii=False)}"
                             ),
                         },
                     ],
@@ -8664,7 +8693,8 @@ class RecommendationService:
                         continue
                     item = dict(raw)
                     assessments = validated_requirement_assessments(
-                        raw.get("requirement_assessments"), intent, candidate
+                        raw.get("requirement_assessments"), intent, candidate,
+                        claim_refs=refs.get(selected_id, {}) if workflow_rank else None,
                     )
                     item["requirement_assessments"] = assessments
                     item["_coverage_score"] = requirement_coverage_score(
@@ -8696,6 +8726,12 @@ class RecommendationService:
                         self.metrics.increment(f"grounded_assessment_{status}")
                         if assessment.get("evidence"):
                             self.metrics.increment("grounded_assessments_with_evidence")
+            elif workflow_rank and isinstance(selected, list):
+                # Without validated requirements there can be no grounded evidence.
+                selected = [
+                    {**item, "requirement_assessments": []}
+                    for item in selected if isinstance(item, dict)
+                ]
             logger.info(
                 "TIMING rank LLM call: %.0f ms (%d candidates in, %d selected, model=%s)",
                 (time.perf_counter() - _rank_started) * 1000.0,

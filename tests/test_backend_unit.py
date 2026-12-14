@@ -3816,6 +3816,64 @@ class CompactRankCandidateTests(unittest.TestCase):
 
 
 class GroundedRequirementTests(unittest.TestCase):
+    def test_workflow_rank_restores_exact_evidence_and_rejects_other_tools_refs(self):
+        svc = make_service(RecordingClient())
+        second = {"id": 8, "evidence_claims": [{**self.claim, "id": "tool:8:features:abc"}]}
+        candidates = [self.candidate, second]
+        calls = []
+
+        def respond(**kwargs):
+            sent = json.loads(kwargs["messages"][1]["content"].split("Choose from these candidates:\n")[1])
+            calls.append(sent)
+            ref = sent[0]["evidence_claims"][0]["id"]
+            payload = {
+                "intent": self.intent,
+                "selected": [
+                    {"id": tool_id, "reason": "Reason", "requirement_assessments": [{
+                        "requirement_id": "build_app", "status": "supported",
+                        "evidence_claim_ids": [ref, ref, "invented"],
+                    }]} for tool_id in [8, 7]
+                ],
+            }
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+
+        svc.client.chat.completions.create = respond
+        original = svc._rank_with_llm("build an app", candidates, 2)
+        compact = svc._rank_with_llm("build an app", candidates, 2, workflow_rank=True)
+        self.assertEqual(compact, original)
+        self.assertLess(len(json.dumps(calls[1])), len(json.dumps(calls[0])))
+        self.assertEqual(calls[0][0]["evidence_claims"][0]["id"], self.claim["id"])
+        self.assertEqual(self.claim["id"], "tool:7:features:abc")
+        ranked, _ = compact
+        self.assertEqual([item["id"] for item in ranked], [7, 8])
+        evidence = ranked[0]["requirement_assessments"][0]["evidence"]
+        self.assertEqual([item["id"] for item in evidence], [self.claim["id"]])
+        self.assertEqual(evidence[0]["source_quote"], self.claim["source_quote"])
+        self.assertEqual(ranked[1]["requirement_assessments"][0]["status"], "unknown")
+
+    def test_workflow_refs_do_not_affect_ordinary_rank_cache_or_prompts(self):
+        svc = make_service(RecordingClient())
+        svc.store.meta[0]["Categories"] = "workflow automation | marketing | writing"
+        query = ("Recommend tools specifically for the Draft stage. Required job: "
+                 "Draft blog posts. Workflow outcome: Write an article.")
+        for mode in ["stack", "balanced", "stack"]:
+            svc.recommend(query, 2, 2, mode=mode)
+        prompts = [call["messages"][1]["content"] for call in svc.client.chat.completions.calls]
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('"id": "c1"', prompts[0])
+        self.assertIn('"id": "tool:', prompts[1])
+
+    def test_workflow_rank_without_intent_never_returns_unverified_refs(self):
+        svc = make_service(RecordingClient())
+        payload = {"selected": [{"id": 7, "requirement_assessments": [
+            {"status": "supported", "evidence_claim_ids": ["c1"]},
+        ]}]}
+        svc.client.chat.completions.create = lambda **_: SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+        ranked, _ = svc._rank_with_llm("build an app", [self.candidate], 1, workflow_rank=True)
+        self.assertEqual(ranked[0]["requirement_assessments"], [])
+
     def setUp(self):
         self.intent = api_module.normalize_advisor_intent(
             {
