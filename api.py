@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
+from copy import deepcopy
 from threading import Lock
 from typing import Any, Generic, TypeVar
 
@@ -201,6 +203,24 @@ MODEL_TOKEN_PRICES_USD: dict[str, dict[str, float]] = {
 }
 
 
+def provider_failure_kind(exc: Exception) -> str:
+    """Bounded diagnostics only. Never include provider messages or request data."""
+    status = getattr(exc, "status_code", None)
+    if status == 429:
+        return "quota" if getattr(exc, "code", None) == "insufficient_quota" else "rate_limit"
+    if status in (401, 403):
+        return "access"
+    if status in (408, 504) or isinstance(exc, TimeoutError) or type(exc).__name__ == "APITimeoutError":
+        return "timeout"
+    if isinstance(status, int) and 500 <= status < 600:
+        return "server"
+    if isinstance(status, int) and 400 <= status < 500:
+        return "request"
+    if isinstance(exc, ConnectionError) or type(exc).__name__ == "APIConnectionError":
+        return "connection"
+    return "unknown"
+
+
 def begin_request_usage() -> None:
     _request_usage.set({
         "input_tokens": 0,
@@ -380,8 +400,12 @@ class Settings:
     max_rank_k: int = _int_env("MAX_RANK_K", 24)
     # Constructor-only experiment switches. Neither a public request nor a
     # deployment environment variable can enable an unverified model path.
-    workflow_rank_format: Literal["baseline", "refs", "compact"] = "baseline"
+    workflow_rank_format: Literal["baseline", "refs", "compact", "evidence"] = "baseline"
     concise_architect: bool = False
+    # Local comparison only. No request, environment or deployment switch.
+    lean_architecture: bool = False
+    lean_ranking: bool = False
+    lean_review: bool = False
     # Reasoning effort for the chat model. Only relevant for reasoning models;
     # gpt-5.4-mini is a fast non-reasoning model, so this is off by default and the
     # parameter is omitted entirely. Opt in with REASONING_EFFORT=low/medium/high
@@ -4845,12 +4869,6 @@ def keyword_scores(q: str, k: int, meta_rows: list[dict[str, Any]]) -> list[tupl
         name_items = tok["name_items"]
         description_items = tok["description_items"]
 
-        if active_domain_tool is not None:
-            if not active_domain_tool(meta):
-                continue
-        elif off_topic_for_query(q, categories, meta):
-            continue
-
         score = 0.0
         for term in ranking_terms:
             if term in name_items:
@@ -4875,7 +4893,9 @@ def keyword_scores(q: str, k: int, meta_rows: list[dict[str, Any]]) -> list[tupl
             if any(term in category_items for term in ("writing", "copywriting", "seo", "marketing")):
                 score += 10.0
         elif marketing_q:
-            if is_marketing_tool(meta):
+            # When marketing is the required domain, every surviving tool
+            # receives this bonus. Check eligibility only once, below.
+            if active_domain_tool is is_marketing_tool or is_marketing_tool(meta):
                 score += 12.0
         elif coding_or_chatbot_q:
             if any(cat in categories for cat in _DEV_ON_TOPIC_CATEGORIES):
@@ -4890,7 +4910,21 @@ def keyword_scores(q: str, k: int, meta_rows: list[dict[str, Any]]) -> list[tupl
             scored.append((score, idx))
 
     scored.sort(reverse=True, key=lambda item: item[0])
-    return scored[:k]
+    # Domain checks inspect the full record but never change the score.
+    # Walk the stable ranking until k eligible rows survive. Never pre-cut
+    # the pool: a specialist may rank below many irrelevant matches.
+    eligible = []
+    for score, idx in scored:
+        meta = meta_rows[idx]
+        if active_domain_tool is not None:
+            if not active_domain_tool(meta):
+                continue
+        elif off_topic_for_query(q, index[idx]["categories"], meta):
+            continue
+        eligible.append((score, idx))
+        if len(eligible) == k:
+            break
+    return eligible[:k]
 
 
 def keyword_search(q: str, k: int, meta_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4940,7 +4974,8 @@ def matches_query_domain(q: str, meta: dict[str, Any]) -> bool:
 
 
 def filter_hits_for_query_domain(hits: list[dict[str, Any]], q: str) -> list[dict[str, Any]]:
-    return [hit for hit in hits if matches_query_domain(q, hit.get("meta") or {})]
+    rule = active_domain_rule(q)
+    return [hit for hit in hits if rule is None or rule(hit.get("meta") or {})]
 
 
 def filter_candidates_for_query_domain(
@@ -4948,10 +4983,13 @@ def filter_candidates_for_query_domain(
     q: str,
     meta_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    # Classify the request once, not once per candidate. Keep both the
+    # per-tool evidence check and the independent claim-based rescue.
+    rule = active_domain_rule(q)
     return [
         candidate for candidate in candidates
         if (
-            matches_query_domain(q, meta_rows[int(candidate["id"])])
+            rule is None or rule(meta_rows[int(candidate["id"])])
             or direct_claim_supports_query(q, candidate)
         )
     ]
@@ -5480,6 +5518,53 @@ RANK_SELECTION_SCHEMA = _rank_selection_schema(
 )
 WORKFLOW_RANK_SCHEMA = _rank_selection_schema("checks", "req", "refs")
 
+# The catalogue graph consumes the ordered IDs, not presentation copy. Preserve
+# intent and explicit per-requirement citations; never infer support by position.
+WORKFLOW_EVIDENCE_SCHEMA = _rank_selection_schema("checks", "req", "refs")
+WORKFLOW_EVIDENCE_SCHEMA["properties"]["selected"]["items"] = {
+    "type": "object", "additionalProperties": False, "required": ["id", "checks"],
+    "properties": {"id": {"type": "integer"},
+                   "checks": {"type": "array", "items": {"type": "string"}}},
+}
+
+
+def _lean_candidate(tool: dict[str, Any]) -> dict[str, Any]:
+    """Preserve every quote and its origin; don't repeat a verbatim description."""
+    claims = tool["evidence_claims"]
+    result = {key: value for key, value in tool.items() if key != "evidence_claims"}
+    result["claims"] = {c["id"]: [c["source_field"], c["quote"]] for c in claims}
+    if any(c["quote"] == tool["description"] and c["source_field"].lower() == "description"
+           for c in claims):
+        del result["description"]
+    return result
+
+
+def _evidence_checks(item: dict[str, Any], lean: bool = False) -> list[dict[str, Any]]:
+    raw = item.pop("checks", None)
+    if not isinstance(raw, list):
+        return []
+    statuses = {"s": "supported", "p": "partial", "n": "unsupported", "?": "unknown"}
+    checks = []
+    for entry in raw:
+        if not isinstance(entry, str):
+            continue
+        if lean:
+            # Expand numbered requirements before per-tool citation validation.
+            short = re.fullmatch(r"([1-8])([+~-])(c[0-9]+(?:,c[0-9]+){0,2})|([1-8])\?", entry)
+            if short:
+                number, sign, claims, unknown = short.groups()
+                if unknown:
+                    entry = f"r{unknown}:?"
+                else:
+                    code = {"+": "s", "~": "p", "-": "n"}[sign]
+                    entry = f"r{number}:{code}:{claims}"
+        match = re.fullmatch(r"(r[1-8]):([spn]):(c[0-9]+(?:,c[0-9]+){0,2})|(r[1-8]):(\?)", entry)
+        if match:
+            req, code, refs, unknown, mark = match.groups()
+            checks.append({"requirement_id": req or unknown, "status": statuses[code or mark],
+                           "evidence_claim_ids": refs.split(",") if refs else []})
+    return checks
+
 
 def _rank_checks(item: dict[str, Any], compact: bool) -> Any:
     # The non-strict JSON fallback may still send the original field names.
@@ -5626,6 +5711,15 @@ WORKFLOW_CRITIC_SYSTEM = (
 )
 
 
+LEAN_CRITIC_SYSTEM = WORKFLOW_CRITIC_SYSTEM + (
+    "\nBe concise and specific. Give one sentence each for the verdict summary and "
+    "the reason. Use short, actionable phrases for lists. Give each risk, improvement "
+    "and missing step once in its own field. Keep every material gap, including "
+    "privacy, budget, approval, ownership and handoff problems. Put the most "
+    "important missing action first. Do not repeat steps already in the plan."
+)
+
+
 _ARCHITECT_STEP_SCHEMA = {
     "type": "object",
     "properties": {
@@ -5721,6 +5815,15 @@ CONCISE_ARCHITECT_SYSTEM = (
 )
 
 
+LEAN_ARCHITECT_SYSTEM = CONCISE_ARCHITECT_SYSTEM + (
+    "\nKeep every step as a structured object. Use concise verb phrases. If the label "
+    "already expresses the complete action, write exactly = in the action field to "
+    "reuse it. Otherwise write the complete action, including owner and conditions. "
+    "Use short concrete nouns for material and output, and one sentence per rationale. "
+    "Preserve decisions, secondary inputs and all constraints."
+)
+
+
 NEWS_ENRICH_SCHEMA = {
     "type": "object",
     "properties": {
@@ -5781,7 +5884,9 @@ class RecommendationService:
             max_entries=settings.cache_max_entries,
             ttl_seconds=settings.cache_ttl_seconds,
         )
-        self.recommend_cache: TTLCache[list[dict[str, Any]]] = TTLCache(
+        self._flight_lock = Lock()
+        self._flights: dict[str, Future] = {}
+        self.recommend_cache: TTLCache[dict[str, Any]] = TTLCache(
             max_entries=settings.cache_max_entries,
             ttl_seconds=settings.cache_ttl_seconds,
         )
@@ -6035,14 +6140,62 @@ class RecommendationService:
         exclude_tools: list[str] | None = None,
         user_context: Any = None,
     ) -> dict[str, Any]:
+        self.metrics.increment("recommend_requests")
+        args = (q, retrieve_k, final_k, filters, mode, conversation_id, history,
+                pre_routed, exclude_tools, user_context)
+        # Never coalesce conversation mutations, personalised requests or streams.
+        # Locks protect only the registry; separate stages always run concurrently.
+        if (conversation_id or history or pre_routed or exclude_tools or user_context
+                or _progress_callback.get() is not None):
+            return self._recommend(*args)
+        material = json.dumps([q, retrieve_k, final_k, mode,
+                               filters.model_dump() if hasattr(filters, "model_dump") else filters],
+                              sort_keys=True)
+        key = hashlib.sha256(material.encode()).hexdigest()
+        with self._flight_lock:
+            flight = self._flights.get(key)
+            owner = flight is None
+            if owner:
+                flight = Future()
+                self._flights[key] = flight
+        if not owner:
+            self.metrics.increment("recommend_inflight_join")
+            result, reasons = flight.result()
+            for reason in reasons:
+                note_degradation(reason)
+            return deepcopy(result)
+
+        # Scope fallback flags to this call. Followers inherit the flags but
+        # never the owner's token usage, progress callbacks or mutable payload.
+        reasons: list[str] = []
+        token = _degradation_reasons.set(reasons)
+        try:
+            result = self._recommend(*args)
+            flight.set_result((deepcopy(result), tuple(reasons)))
+            return result
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self._flight_lock:
+                self._flights.pop(key, None)
+            _degradation_reasons.reset(token)
+            for reason in reasons:
+                note_degradation(reason)
+
+    def _recommend(
+        self, q: str, retrieve_k: int, final_k: int, filters: Any, mode: str,
+        conversation_id: str | None, history: Any, pre_routed: bool,
+        exclude_tools: list[str] | None, user_context: Any,
+    ) -> dict[str, Any]:
         # pre_routed=True means the chat() planner already classified intent as a
         # fresh/refined search, so we skip recommend()'s own conversational gating
         # (explanation / specific-tool / criterion / alternative / pick-best) and go
         # straight to retrieval + ranking. The standalone /recommend endpoint leaves
         # pre_routed=False so it still behaves conversationally on its own.
-        self.metrics.increment("recommend_requests")
         workflow_rank = (
-            self.settings.workflow_rank_format in ("refs", "compact")
+            (self.settings.workflow_rank_format in ("refs", "compact")
+             or (self.settings.workflow_rank_format == "evidence" and final_k == 8))
             and not pre_routed and mode == "stack"
             and q.startswith("Recommend tools specifically for the ")
             and " stage. Required job: " in q and ". Workflow outcome: " in q
@@ -6423,24 +6576,19 @@ class RecommendationService:
         )
         if workflow_rank:
             cache_key = f"workflow-{self.settings.workflow_rank_format}-v1:" + cache_key
+            if self.settings.lean_ranking and self.settings.workflow_rank_format == "evidence":
+                cache_key = "lean:" + cache_key
         # Personalization changes the result (owned/avoid tools excluded, ranker
         # tailored to the user's stack), so it MUST be part of the cache key —
         # otherwise two users with different stacks would collide on the same
         # entry. Non-personalized requests keep the exact prior key, so they
         # still share cache with each other.
-        if personalization:
-            cache_key = f"{cache_key}:ctx={json.dumps(personalization, sort_keys=True)}"
+        cache_key = json.dumps([cache_key, personalization, sorted(exclude_ref_names)], sort_keys=True)
         cached = self.recommend_cache.get(cache_key)
         if cached is not None:
             self.metrics.increment("recommend_cache_hit")
-            if isinstance(cached, dict):
-                cached_hits = cached.get("hits") or []
-                cached_intent = cached.get("intent")
-            else:
-                # Backwards compatibility with entries written before grounded
-                # intent became part of the recommendation result.
-                cached_hits = cached
-                cached_intent = None
+            cached_hits = deepcopy(cached.get("hits") or [])
+            cached_intent = deepcopy(cached.get("intent"))
             if conversation_id:
                 self.shortlists[conversation_id] = cached_hits
                 self.shortlist_pointers[conversation_id] = 0
@@ -6578,7 +6726,8 @@ class RecommendationService:
                         ),
                     }
             hits = [enrich_hit(hit, q) for hit in hits]
-            self.recommend_cache.set(cache_key, hits)
+            # Keep the conversation shortlist, but a keyword fallback must
+            # never shadow a fresh provider result on the next search.
             if conversation_id:
                 self.shortlists[conversation_id] = hits
                 self.shortlist_pointers[conversation_id] = 0
@@ -6864,7 +7013,10 @@ class RecommendationService:
             allowed_ids={int(candidate["id"]) for candidate in candidates},
         )
 
+        ranked = bool(final_hits)
         if not final_hits:
+            if selected:
+                note_degradation("rank_no_eligible_hits")
             final_hits = [
                 enrich_hit(
                     {
@@ -6938,10 +7090,10 @@ class RecommendationService:
         if coding_intent and final_hits:
             final_hits = prioritize_coding_hits(final_hits)
 
-        self.recommend_cache.set(
-            cache_key,
-            {"hits": final_hits, "intent": advisor_intent},
-        )
+        if ranked and not current_degradation_reasons():
+            self.recommend_cache.set(
+                cache_key, deepcopy({"hits": final_hits, "intent": advisor_intent})
+            )
         if conversation_id:
             self.shortlists[conversation_id] = final_hits
             self.shortlist_pointers[conversation_id] = 0
@@ -8284,7 +8436,8 @@ class RecommendationService:
                     _operation="workflow_critic",
                     model=self.settings.chat_model,
                     messages=[
-                        {"role": "system", "content": WORKFLOW_CRITIC_SYSTEM},
+                        {"role": "system", "content": LEAN_CRITIC_SYSTEM
+                         if self.settings.lean_review else WORKFLOW_CRITIC_SYSTEM},
                         {
                             "role": "user",
                             "content": f"Goal: {goal}\n\nProposed workflow:\n{plan}",
@@ -8343,6 +8496,9 @@ class RecommendationService:
                     user += f"\n\nBaseline step outline:\n{baseline}"
                 system = (CONCISE_ARCHITECT_SYSTEM if self.settings.concise_architect
                           else WORKFLOW_ARCHITECT_SYSTEM)
+                lean = self.settings.lean_architecture
+                if lean:
+                    system = LEAN_ARCHITECT_SYSTEM
                 resp = self._chat_create(
                     _operation="workflow_architect",
                     model=self.settings.chat_model,
@@ -8352,7 +8508,8 @@ class RecommendationService:
                     ],
                     temperature=0.2,
                     response_format=self._structured_format(
-                        "workflow_architect", WORKFLOW_ARCHITECT_SCHEMA
+                        "lean_architect" if lean else "workflow_architect",
+                        WORKFLOW_ARCHITECT_SCHEMA,
                     ),
                 )
             data = json.loads(resp.choices[0].message.content)
@@ -8377,13 +8534,26 @@ class RecommendationService:
         def _steps(value: Any) -> list[dict[str, Any]] | None:
             steps = []
             previous_output = ""
+            if lean and (not isinstance(value, list) or not 1 <= len(value) <= 10):
+                return None
             for raw in (value or [])[:10]:
                 if not isinstance(raw, dict):
+                    if lean:
+                        return None
                     previous_output = ""
                     continue
+                if lean:
+                    if (not all(isinstance(raw.get(key), str) and raw[key].strip()
+                                for key in ("label", "action", "input", "output"))
+                            or raw.get("kind") not in _ARCHITECT_STEP_SCHEMA["properties"]["kind"]["enum"]
+                            or not isinstance(raw.get("capability_ids"), list)
+                            or not all(isinstance(cap, str) for cap in raw["capability_ids"])):
+                        return None
+                    if raw["action"].strip() == "=":
+                        raw = {**raw, "action": raw["label"]}
                 material = _text(raw.get("input"), 160)
                 output = _text(raw.get("output"), 160)
-                if self.settings.concise_architect:
+                if self.settings.concise_architect or lean:
                     # A reference is only meaningful within the same ordered
                     # job. Never silently drop a step or substitute a partial
                     # input if a reference is malformed.
@@ -8410,8 +8580,13 @@ class RecommendationService:
             if not isinstance(raw, dict):
                 continue
             jobs = []
+            if lean and (not isinstance(raw.get("jobs"), list) or len(raw["jobs"]) > 6):
+                continue
             for job in (raw.get("jobs") or [])[:6]:
                 if not isinstance(job, dict) or not str(job.get("label") or "").strip():
+                    if lean:
+                        jobs = []
+                        break
                     continue
                 steps = _steps(job.get("steps"))
                 if steps is None:
@@ -8711,8 +8886,19 @@ class RecommendationService:
             if mode == MODE_ONE_BEST
             else f"Select up to {final_k} tools (fewer is fine if only a few truly fit)."
         )
-        compact = workflow_rank and self.settings.workflow_rank_format == "compact"
-        if compact:
+        evidence = workflow_rank and self.settings.workflow_rank_format == "evidence"
+        lean = evidence and self.settings.lean_ranking
+        check_rules = (
+            "Claims map exact IDs to [source field, quote]. Use concise intent phrases. "
+            "Checks: requirement number then + supported, ~ partial, - unsupported "
+            "and 1-3 exact claim IDs for this tool; ? unknown without claims. "
+            "Example checks for r1...r4: [\"1+c5\",\"2~c2,c4\",\"3-c8\",\"4?\"]. "
+            if lean else
+            "Use r1:s:c5 for supported, r2:p:c2,c4 for partial, r3:n:c8 for unsupported, "
+            "r4:? for unknown. Use 1-3 exact claim IDs from that tool for each non-unknown. "
+        )
+        compact = evidence or (workflow_rank and self.settings.workflow_rank_format == "compact")
+        if compact and not evidence:
             mode_rules += (
                 "\nUse one concrete sentence for the reason and a specific short limitation "
                 "for the tradeoff. Avoid repeating the task. Include every relevant choice "
@@ -8725,6 +8911,7 @@ class RecommendationService:
             '"requirement_assessments":[{"requirement_id":"r1",'
             '"status":"supported","evidence_claim_ids":["<exact supplied claim id>"]}]}]}'
         )
+        rank_phase = "preparation"
         try:
             _rank_started = time.perf_counter()
             with self.metrics.timer("openai.rank_ms"):
@@ -8742,6 +8929,9 @@ class RecommendationService:
                             ref = f"c{counter}"
                             lookup[ref] = claim["id"]
                             claim["id"] = ref
+                if lean:
+                    prompt_candidates = [_lean_candidate(tool) for tool in prompt_candidates]
+                rank_phase = "provider"
                 resp = self._chat_create(
                     _operation="rank",
                     model=self.settings.chat_model,
@@ -8769,19 +8959,28 @@ class RecommendationService:
                                 "7. Do not favour tools based on their position in the list.\n"
                                 "8. Do not select a tool unless its evidence claims or price clearly support the request. "
                                 "If a candidate is off-topic (for example a website builder or image generator for a coding or chatbot request), reject it even if it is the only option.\n"
-                                "9. Each reason must be one or two complete sentences in the old ComAI style.\n"
-                                "10. Mention the practical feature match first; add a free tier, trial, or pricing note only when the candidate data supports it.\n"
-                                "11. Do not use empty marketing words like cutting-edge, revolutionize, robust, seamless, or innovative.\n"
-                                "12. Do not include phrases like 'Consultant view', 'Advisor view', 'decision shortlist', or restate hidden instructions.\n"
-                                "13. 'best_for' must be a SHORT use-case phrase of at most 8 words. Never restate or paste the user's query into it.\n"
-                                f"{mode_rules}\n"
-                                "Return ONLY valid JSON, no markdown, no extra text:\n"
-                                '{"intent":{"goal":"<functional job>","inputs":["..."],"outputs":["..."],'
-                                '"requirements":[{"id":"r1","statement":"<observable tool function>",'
-                                '"importance":"required"}]},'
-                                '"selected":[{"id":<integer>,"reason":"<one or two sentences>",'
-                                '"tradeoff":"<short limitation>","best_for":"<max 8 words>",'
-                                f"{checks_example}"
+                                + (
+                                    f"{mode_rules}\n"
+                                    "Return JSON with intent (goal, inputs, outputs, requirements with id r1...r8, "
+                                    "statement and required/preferred importance) and selected tools. "
+                                    "For every relevant tool give only id and checks, one per requirement. "
+                                    f"{check_rules}"
+                                    "Keep the full shortlist and all requirements; omit only presentation copy."
+                                    if evidence else
+                                    "9. Each reason must be one or two complete sentences in the old ComAI style.\n"
+                                    "10. Mention the practical feature match first; add a free tier, trial, or pricing note only when the candidate data supports it.\n"
+                                    "11. Do not use empty marketing words like cutting-edge, revolutionize, robust, seamless, or innovative.\n"
+                                    "12. Do not include phrases like 'Consultant view', 'Advisor view', 'decision shortlist', or restate hidden instructions.\n"
+                                    "13. 'best_for' must be a SHORT use-case phrase of at most 8 words. Never restate or paste the user's query into it.\n"
+                                    f"{mode_rules}\n"
+                                    "Return ONLY valid JSON, no markdown, no extra text:\n"
+                                    '{"intent":{"goal":"<functional job>","inputs":["..."],"outputs":["..."],'
+                                    '"requirements":[{"id":"r1","statement":"<observable tool function>",'
+                                    '"importance":"required"}]},'
+                                    '"selected":[{"id":<integer>,"reason":"<one or two sentences>",'
+                                    '"tradeoff":"<short limitation>","best_for":"<max 8 words>",'
+                                    f"{checks_example}"
+                                )
                             ),
                         },
                         {
@@ -8796,12 +8995,27 @@ class RecommendationService:
                     ],
                     temperature=0.2,
                     response_format=self._structured_format(
-                        "workflow_rank" if compact else "rank_selection",
-                        WORKFLOW_RANK_SCHEMA if compact else RANK_SELECTION_SCHEMA,
+                        "workflow_evidence" if evidence else "workflow_rank" if compact else "rank_selection",
+                        WORKFLOW_EVIDENCE_SCHEMA if evidence else WORKFLOW_RANK_SCHEMA if compact else RANK_SELECTION_SCHEMA,
                     ),
                 )
-            data = json.loads(resp.choices[0].message.content)
-            selected = data.get("selected", [])
+            rank_phase = "missing_choice"
+            choice = resp.choices[0]
+            if getattr(choice.message, "refusal", None) or getattr(choice, "finish_reason", None) == "content_filter":
+                rank_phase = "refused"
+                raise ValueError("Rank refused")
+            if getattr(choice, "finish_reason", None) == "length":
+                rank_phase = "truncated"
+                raise ValueError("Incomplete rank")
+            rank_phase = "invalid_json"
+            data = json.loads(choice.message.content)
+            rank_phase = "invalid_shape"
+            if not isinstance(data, dict) or not isinstance(data.get("selected"), list):
+                raise ValueError("Invalid selection")
+            selected = data["selected"]
+            if not selected:
+                note_degradation("rank_empty_selection")
+            rank_phase = "validation"
             intent = normalize_advisor_intent(data.get("intent"), q)
             if isinstance(selected, list) and intent:
                 candidate_by_id = {
@@ -8820,10 +9034,13 @@ class RecommendationService:
                         continue
                     item = dict(raw)
                     assessments = validated_requirement_assessments(
-                        _rank_checks(item, compact), intent, candidate,
+                        _evidence_checks(item, lean) if evidence else _rank_checks(item, compact),
+                        intent, candidate,
                         claim_refs=refs.get(selected_id, {}) if workflow_rank else None,
                     )
                     item["requirement_assessments"] = assessments
+                    if evidence:
+                        item["reason"] = local_reason(q, self.store.meta[selected_id])
                     item["_coverage_score"] = requirement_coverage_score(
                         assessments, intent
                     )
@@ -8841,6 +9058,8 @@ class RecommendationService:
                             int(item.get("_original_index") or 0),
                         )
                     )
+                if selected and not normalized_selected:
+                    note_degradation("rank_invalid_candidates")
                 selected = normalized_selected
                 self.metrics.increment("grounded_rank_responses")
                 self.metrics.increment(
@@ -8855,6 +9074,8 @@ class RecommendationService:
                             self.metrics.increment("grounded_assessments_with_evidence")
             elif workflow_rank and isinstance(selected, list):
                 # Without validated requirements there can be no grounded evidence.
+                if selected and not any(isinstance(item, dict) for item in selected):
+                    note_degradation("rank_invalid_candidates")
                 selected = [dict(item) for item in selected if isinstance(item, dict)]
                 for item in selected:
                     item.pop("checks", None)
@@ -8868,11 +9089,11 @@ class RecommendationService:
             )
             return (selected if isinstance(selected, list) else []), intent
         except Exception as exc:
-            logger.warning(
-                "OpenAI ranking failed (%s): %s; returning FAISS fallback recommendations",
-                type(exc).__name__,
-                exc,
-            )
+            phase = rank_phase
+            if phase == "provider":
+                phase = "provider_" + provider_failure_kind(exc)
+            note_degradation("rank_" + phase)
+            logger.warning("Ranking failed (%s); using retrieval fallback", phase)
             self.metrics.increment("openai_rank_errors")
             note_degradation("llm_rank_failed")
             return [], None

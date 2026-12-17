@@ -3853,6 +3853,12 @@ class GroundedRequirementTests(unittest.TestCase):
 
     def test_workflow_refs_do_not_affect_ordinary_rank_cache_or_prompts(self):
         svc = make_service(RecordingClient())
+        # A valid ranked hit is reusable. The recording stub's default {}
+        # intentionally triggers an uncached retrieval-order fallback.
+        def rank(**kwargs):
+            svc.client.chat.completions.calls.append(kwargs)
+            return FakeChatCompletions().create(**kwargs)
+        svc.client.chat.completions.create = rank
         svc.settings = dataclasses.replace(svc.settings, workflow_rank_format="refs")
         svc.store.meta[0]["Categories"] = "workflow automation | marketing | writing"
         query = ("Recommend tools specifically for the Draft stage. Required job: "

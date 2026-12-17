@@ -5,7 +5,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 import api
-from tests.test_backend_unit import RecordingClient, make_service
+from tests.test_backend_unit import FakeClient, RecordingClient, make_service
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 
 
 def service(rank="baseline", concise=False):
@@ -21,7 +24,118 @@ def reply(payload):
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
 
 
+class CacheTests(TestCase):
+    query = ("Recommend tools specifically for the Draft stage. Required job: "
+             "Draft blog posts. Workflow outcome: Write a blog.")
+
+    def setUp(self):
+        self.client = FakeClient()
+        self.svc = make_service(self.client)
+        self.svc.store.meta[0]["Categories"] = "workflow automation | marketing | writing"
+
+    def search(self, **kwargs):
+        api.begin_degradation_tracking()
+        result = self.svc.recommend(self.query, 40, 8, mode="stack", **kwargs)
+        return result, api.current_degradation_reasons()
+
+    def test_rank_faults_are_distinct_safe_and_not_retried_or_cached(self):
+        def choice(content, finish="stop", refusal=None):
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content=content, refusal=refusal), finish_reason=finish)])
+
+        limited = RuntimeError("private error")
+        limited.status_code = 429
+        for cause, output in [
+            ("provider_rate_limit", limited),
+            ("provider_timeout", TimeoutError("private error")),
+            ("provider_connection", ConnectionError("private error")),
+            ("refused", choice(None, refusal="private refusal")),
+            ("truncated", choice('{"selected": []}', "length")),
+            ("invalid_json", choice("private data")),
+            ("invalid_shape", reply({"selected": "private data"})),
+            ("empty_selection", reply({"selected": []})),
+            ("no_eligible_hits", reply({"selected": [{"id": 999999}]})),
+        ]:
+            with self.subTest(cause=cause), patch.object(
+                    self.client.chat.completions, "create", side_effect=[output]) as create:
+                result, reasons = self.search()
+                self.assertTrue(result["hits"])
+                self.assertIn("rank_" + cause, reasons)
+                self.assertNotIn("private", str(reasons))
+                self.assertEqual(create.call_count, 1)
+                self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+        self.assertFalse(self.search()[1])
+
+    def test_outage_recovery_is_not_masked_by_either_cache(self):
+        self.client.embeddings.should_fail = True
+        fallback, reasons = self.search()
+        self.assertTrue(reasons and fallback["hits"])
+        self.client.embeddings.should_fail = False
+        with patch.object(self.client.chat.completions, "create", return_value=reply({})):
+            fallback, reasons = self.search()
+            self.assertTrue(reasons and fallback["hits"])
+        self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+        ranked, reasons = self.search()
+        self.assertFalse(reasons)
+        self.assertEqual(self.search()[0], ranked)
+        self.assertEqual(self.client.embeddings.calls, 2)
+        self.assertEqual(self.client.chat.completions.calls, 1)
+
+    def test_simultaneous_identical_searches_share_work_not_mutable_results(self):
+        for outage in (False, True):
+            with self.subTest(outage=outage):
+                client = FakeClient(embedding_failure=outage)
+                self.svc = make_service(client)
+                self.svc.store.meta[0]["Categories"] = "workflow automation | marketing | writing"
+                joined = Event()
+                create = client.embeddings.create
+                def wait_for_join(**kwargs):
+                    if not joined.wait(5):
+                        raise TimeoutError("no follower")
+                    return create(**kwargs)
+                def count(name, amount=1):
+                    if name == "recommend_inflight_join":
+                        joined.set()
+                with patch.object(client.embeddings, "create", wait_for_join), patch.object(
+                        self.svc.metrics, "increment", count), ThreadPoolExecutor(2) as pool:
+                    futures = [pool.submit(self.search) for _ in range(2)]
+                    a, b = [f.result(timeout=8) for f in futures]
+                self.assertTrue(joined.is_set())
+                self.assertEqual(a, b)
+                self.assertEqual(bool(a[1]), outage)
+                self.assertEqual(client.embeddings.calls, 1)
+                self.assertEqual(client.chat.completions.calls, 0 if outage else 1)
+                self.assertIsNot(a[0]["hits"][0], b[0]["hits"][0])
+                self.assertFalse(self.svc._flights)
+
+    def test_owner_error_releases_key_and_separate_sessions_keep_their_shortlists(self):
+        with patch.object(self.svc, "_recommend", side_effect=ValueError("bad input")):
+            with self.assertRaises(ValueError):
+                self.search()
+        self.assertFalse(self.svc._flights)
+        self.search()
+        self.search(conversation_id="first")
+        self.search(conversation_id="second")
+        self.assertIsNot(self.svc.shortlists["first"], self.svc.shortlists["second"])
+
+
 class RankingTests(TestCase):
+    def test_lean_checks_restore_exact_ids_and_statuses(self):
+        self.assertEqual(api._evidence_checks({"checks": ["1+c2", "2~c1,c4", "3-c2", "4?",
+                                                          "1+bad", "0+c3", "6+c1:?", "7+"]}, lean=True),
+                         api._evidence_checks({"checks": ["r1:s:c2", "r2:p:c1,c4", "r3:n:c2", "r4:?"]}))
+
+    def test_lean_candidate_never_drops_distinct_description_or_citation(self):
+        tool = dict(id=5, name="Tool", description="Transcribe", price="Free", categories="Audio",
+                    evidence_claims=[dict(id="c1", source_field="Description", quote="Transcribe"),
+                                     dict(id="c2", source_field="Features", quote="Export")])
+        result = api._lean_candidate(tool)
+        self.assertNotIn("description", result)
+        self.assertEqual(result["claims"], {"c1": ["Description", "Transcribe"], "c2": ["Features", "Export"]})
+        tool["description"] = "Transcribe and summarise"
+        self.assertEqual(api._lean_candidate(tool)["description"], tool["description"])
+        self.assertEqual(len(tool["evidence_claims"]), 2)
+
     query = ("Recommend tools specifically for the Draft stage. Required job: "
              "Draft social posts. Workflow outcome: Run a marketing campaign.")
 
@@ -40,6 +154,25 @@ class RankingTests(TestCase):
         self.assertEqual(compact["response_format"]["json_schema"]["name"], "workflow_rank")
         self.assertIn('"id":"c1"', compact["messages"][1]["content"])
 
+    def test_evidence_format_only_for_catalogue_backed_workflow_shortlists(self):
+        for size, expected in [(1, "rank_selection"), (8, "workflow_evidence")]:
+            svc = service("evidence")
+            svc.recommend(self.query, 40, size, mode="stack")
+            call = svc.client.chat.completions.calls[0]
+            schema = call["response_format"]["json_schema"]
+            self.assertEqual(schema["name"], expected)
+            fields = schema["schema"]["properties"]["selected"]["items"]["required"]
+            self.assertEqual("reason" in fields, size == 1)
+
+    def test_evidence_wire_checks_are_explicit_not_positional(self):
+        item = {"checks": ["r2:p:c2,c3", "r1:s:c1", "r3:n:c7", "r4:?",
+                           "r5:s:", "r6:s:invented", None, "r7:s:c1:extra"]}
+        checks = api._evidence_checks(item)
+        self.assertNotIn("checks", item)
+        self.assertEqual([r["status"] for r in checks], ["partial", "supported", "unsupported", "unknown"])
+        self.assertEqual(checks[0]["requirement_id"], "r2")
+        self.assertEqual(checks[0]["evidence_claim_ids"], ["c2", "c3"])
+
     def test_short_checks_keep_evidence_and_order_with_or_without_strict_schema(self):
         def run(mode, strict=True):
             svc = service(mode)
@@ -53,7 +186,9 @@ class RankingTests(TestCase):
                 for tool_id in [1, 0]:
                     # Same citation for both candidates. Only the owner can get credit.
                     check = {"status": "supported"}
-                    if mode == "compact":
+                    if mode == "evidence":
+                        rows.append({"id": tool_id, "checks": [f"r1:s:{ref},{ref},c9999"]})
+                    elif mode == "compact":
                         check.update(req="r1", refs=[ref, ref, "invented"])
                         rows.append({"id": tool_id, "checks": [check]})
                     else:
@@ -71,6 +206,11 @@ class RankingTests(TestCase):
         self.assertEqual(original, run("refs"))
         self.assertEqual(original, run("compact"))
         self.assertEqual(original, run("compact", strict=False))
+        for strict in (True, False):
+            evidence = run("evidence", strict)
+            for row in evidence[0]:
+                self.assertTrue(row.pop("reason"))
+            self.assertEqual(original, evidence)
         ranked, _ = original
         self.assertEqual([row["id"] for row in ranked], [0, 1])
         self.assertEqual(ranked[1]["requirement_assessments"][0]["status"], "unknown")
@@ -79,6 +219,49 @@ class RankingTests(TestCase):
 
 
 class ArchitectureTests(TestCase):
+    def test_lean_steps_preserve_fields_and_fail_closed(self):
+        svc = service()
+        svc.settings = dataclasses.replace(svc.settings, lean_architecture=True)
+        first = dict(kind="create", label="Draft copy", action="=", input="Brief",
+                     output="Campaign", capability_ids=["text_generation"])
+        second = dict(kind="review", label="Approve", action="Owner reviews and signs", input="@prev",
+                      output="Signed copy", capability_ids=["review", "approval_workflow"])
+
+        def call(steps):
+            def respond(**kwargs):
+                self.assertEqual(kwargs["response_format"]["json_schema"]["name"], "lean_architect")
+                self.assertEqual(kwargs["response_format"]["json_schema"]["schema"], api.WORKFLOW_ARCHITECT_SCHEMA)
+                return reply({"candidates": [{"jobs": [{"label": "Campaign", "steps": steps}]}]})
+            svc.client.chat.completions.create = respond
+            result = svc.workflow_architect(self.goal, self.baseline)
+            api.WorkflowArchitectResponse.model_validate(result)
+            return result
+
+        steps = call([first, second])["candidates"][0]["jobs"][0]["steps"]
+        self.assertEqual(steps[0]["action"], "Draft copy")
+        self.assertEqual(steps[1], dict(kind="review", label="Approve", action="Owner reviews and signs",
+                                        input="Campaign", output="Signed copy", capability_ids=["review", "approval_workflow"]))
+        for invalid in [[second], [first, "review|bad"], [first, dict(second, label="")],
+                        [first, dict(second, input="@prev + signature")],
+                        [first, dict(second, kind="bogus")], [first, None], [first] * 11]:
+            self.assertEqual(call(invalid)["source"], "unavailable")
+
+    def test_review_uses_same_model_schema_and_full_context(self):
+        svc = service()
+        svc.settings = dataclasses.replace(svc.settings, lean_review=True)
+        result = dict(verdict="revise", summary="Missing approval.", why_this_should_work="Stages connect.",
+                      risks=["Unsigned release"], strategy_improvements=["Assign owner"],
+                      missing_business_steps=["Require an owner signature"])
+        def respond(**kwargs):
+            self.assertEqual(kwargs["model"], svc.settings.chat_model)
+            self.assertEqual(kwargs["response_format"]["json_schema"]["schema"], api.WORKFLOW_CRITIC_SCHEMA)
+            self.assertIn(api.WORKFLOW_CRITIC_SYSTEM, kwargs["messages"][0]["content"])
+            self.assertIn(self.baseline, kwargs["messages"][1]["content"])
+            self.assertIn(self.goal, kwargs["messages"][1]["content"])
+            return reply(result)
+        svc.client.chat.completions.create = respond
+        self.assertEqual(svc.workflow_critic(self.goal, self.baseline), {"source": "llm", **result})
+
     goal = "Review the weekly campaign, get owner approval and update the existing CRM."
     baseline = "Draft > Review > Publish"
 

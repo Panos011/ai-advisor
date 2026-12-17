@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import unittest
+from unittest.mock import patch
 
 import api
 
@@ -27,6 +28,16 @@ def load_meta():
 
 
 class DomainTopicalityTests(unittest.TestCase):
+    def test_keyword_limit_counts_eligible_tools_and_preserves_tie_order(self):
+        # All scores tie. Reject the first row and verify that only enough
+        # records are inspected to fill the shortlist, not just the top k.
+        rows = [{"Name": "Campaign marketing", "row": i} for i in range(5)]
+        with patch.object(api, "is_marketing_tool", side_effect=lambda row: row["row"] > 0) as eligible:
+            hits = api.keyword_scores("marketing campaign", 2, rows)
+            self.assertEqual([idx for _, idx in hits], [1, 2])
+            self.assertEqual(eligible.call_count, 3)
+            self.assertEqual(hits, api.keyword_scores("marketing campaign", len(rows), rows)[:2])
+
     def test_invoice_query_does_not_empty_the_catalogue(self):
         """The bug in one assertion: an invoice query must leave candidates."""
         meta = load_meta()
