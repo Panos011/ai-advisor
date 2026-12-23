@@ -13,10 +13,10 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 from Blocklist import build_match_keys, load_blocklist, row_match, website_domain
+from Catalog_Source import PUBLIC_BUCKET, validate_catalog_url
 
 
 DATASET = "AI_tools.csv"
@@ -131,21 +131,8 @@ def apply_upsert(upsert, path=DATASET):
     return len(rows)
 
 
-def validate_catalog_url(url):
-    parsed = urlparse(url)
-    decoded_path = unquote(parsed.path)
-    if parsed.scheme != "https" or parsed.hostname != "firebasestorage.googleapis.com":
-        raise ValueError("Backfill catalogue must come from Firebase Storage.")
-    expected_prefix = (
-        "/v0/b/ai-discovery-platform.firebasestorage.app/"
-        "o/catalog/tool-catalog-"
-    )
-    if not decoded_path.startswith(expected_prefix):
-        raise ValueError("Backfill URL is not a versioned CommAI catalogue artifact.")
-
-
-def download_catalog(url):
-    validate_catalog_url(url)
+def download_catalog(url, expected_version=None):
+    bucket = validate_catalog_url(url, expected_version)
     request = Request(url, headers={"User-Agent": "CommAI-Advisor-Publisher/1.0"})
     with urlopen(request, timeout=60) as response:
         body = response.read(MAX_CATALOG_BYTES + 1)
@@ -158,12 +145,16 @@ def download_catalog(url):
     payload = json.loads(body.decode("utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("tools"), list):
         raise ValueError("Catalogue artifact does not contain a tools array.")
+    if bucket == PUBLIC_BUCKET and not clean(payload.get("catalogVersion")):
+        raise ValueError("Public catalogue artifact has no version.")
     return payload
 
 
 def apply_backfill(backfill, path=DATASET):
-    catalog = download_catalog(clean(backfill.get("catalogDownloadUrl")))
     expected_version = clean(backfill.get("catalogVersion"))
+    catalog = download_catalog(
+        clean(backfill.get("catalogDownloadUrl")), expected_version
+    )
     artifact_version = clean(catalog.get("catalogVersion"))
     legacy_unversioned = (
         not artifact_version
