@@ -103,26 +103,38 @@ def write_rows(rows, path=DATASET):
 
 def same_tool(row, tool):
     tool_id = clean(tool.get("toolId") or tool.get("id"))
-    if tool_id and clean(row.get("Tool_ID")) == tool_id:
-        return True
-    website = clean(tool.get("website"))
-    if website and website_domain(row.get("Tool_link")) == website_domain(website):
-        return True
-    return clean(row.get("Name")).lower() == clean(tool.get("name")).lower()
+    existing_id = clean(row.get("Tool_ID"))
+    if existing_id:
+        # Multiple products may share a vendor domain or a display name.
+        return existing_id == tool_id
+    if clean(row.get("Name")).casefold() != clean(tool.get("name")).casefold():
+        return False
+    old_domain = website_domain(row.get("Tool_link") or row.get("Source_URL"))
+    new_domain = website_domain(tool.get("website"))
+    return not old_domain or not new_domain or old_domain == new_domain
+
+
+def keep_local_logo(row, existing_rows, matches):
+    # Publications are snapshots, not patches. Missing prices and claims
+    # are unknown. Only the local file name is outside the catalogue schema.
+    for index in matches:
+        original = existing_rows[index]
+        if clean(original.get("Tool_ID")) == row["Tool_ID"]:
+            row["Logo_File"] = clean(original.get("Logo_File"))
+            break
 
 
 def apply_upsert(upsert, path=DATASET):
     row = tool_row(upsert)
+    if not row["Tool_ID"]:
+        raise ValueError("Incremental Advisor upsert needs a stable tool id.")
     if not row["Name"] or not row["Description"]:
         raise ValueError("Incremental Advisor upsert needs a name and description.")
     rows = read_rows(path)
     matches = [index for index, existing in enumerate(rows) if same_tool(existing, upsert)]
     if matches:
-        original = rows[matches[0]]
-        rows[matches[0]] = {
-            field: row.get(field) or clean(original.get(field))
-            for field in FIELDNAMES
-        }
+        keep_local_logo(row, rows, matches)
+        rows[matches[0]] = row
         for index in reversed(matches[1:]):
             rows.pop(index)
     else:
@@ -168,20 +180,14 @@ def apply_backfill(backfill, path=DATASET):
     blocked = build_match_keys(load_blocklist())
     existing_rows = read_rows(path)
     by_id = {}
-    by_name = {}
-    by_domain = {}
+    legacy_by_name = {}
     for index, existing in enumerate(existing_rows):
         tool_id = clean(existing.get("Tool_ID"))
-        name = clean(existing.get("Name")).lower()
-        domain = website_domain(
-            existing.get("Tool_link") or existing.get("Source_URL")
-        )
         if tool_id:
             by_id.setdefault(tool_id, []).append(index)
-        if name:
-            by_name.setdefault(name, []).append(index)
-        if domain:
-            by_domain.setdefault(domain, []).append(index)
+        else:
+            name = clean(existing.get("Name")).casefold()
+            legacy_by_name.setdefault(name, []).append(index)
 
     rows = []
     consumed_existing = set()
@@ -200,18 +206,10 @@ def apply_backfill(backfill, path=DATASET):
         if not row["Tool_ID"] or row["Tool_ID"] in seen_ids:
             raise ValueError("Published catalogue has a missing or duplicate tool id.")
         seen_ids.add(row["Tool_ID"])
-        matches = set(by_id.get(row["Tool_ID"], []))
-        matches.update(by_name.get(row["Name"].lower(), []))
-        domain = website_domain(row.get("Tool_link") or row.get("Source_URL"))
-        if domain:
-            matches.update(by_domain.get(domain, []))
-        if matches:
-            original = existing_rows[min(matches)]
-            row = {
-                field: row.get(field) or clean(original.get(field))
-                for field in FIELDNAMES
-            }
-            consumed_existing.update(matches)
+        keep_local_logo(row, existing_rows, by_id.get(row["Tool_ID"], []))
+        for index in legacy_by_name.get(row["Name"].casefold(), []):
+            if same_tool(existing_rows[index], tool):
+                consumed_existing.add(index)
         rows.append(row)
     published_count = len(rows)
     if published_count != len(catalog["tools"]):

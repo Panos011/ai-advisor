@@ -13,8 +13,10 @@ from Apply_Publications import (
     apply_upsert,
     download_catalog,
     parse_payload,
+    read_rows,
     validate_catalog_url,
     write_catalog_state,
+    write_rows,
 )
 from Catalog_Publication_Poll import (
     build_backfill_payload,
@@ -76,6 +78,63 @@ class PublicationSyncTests(unittest.TestCase):
             self.assertEqual(rows[0]["Name"], "Renamed")
             self.assertIn("Research", rows[0]["Features"])
             self.assertEqual(rows[0]["Tool_ID"], "tool-1")
+
+    @patch("Apply_Publications.download_catalog")
+    def test_snapshot_does_not_resurrect_old_prices_or_claims(self, download):
+        current = {"id": "current", "name": "Current", "description": "Latest",
+                   "website": "https://shared.example/current"}
+        download.return_value = {"catalogVersion": "v1", "tools": [current]}
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            for kind in ("upsert", "backfill"):
+                with self.subTest(kind=kind):
+                    write_rows([
+                        {"Name": "Sibling", "Tool_ID": "other", "Price": "$500",
+                         "Tool_link": "https://shared.example/other", "Logo_File": "other.png"},
+                        {"Name": "Current", "Tool_ID": "current", "Price": "$10",
+                         "Features": "Export", "Pros": "Cheap", "Unique_Value": "Old",
+                         "Logo_File": "current.png"},
+                    ], dataset)
+                    if kind == "upsert":
+                        apply_upsert(current, dataset)
+                    else:
+                        apply_backfill({"catalogVersion": "v1", "toolCount": 1}, dataset)
+                    rows = {r["Tool_ID"]: r for r in read_rows(dataset)}
+                    if kind == "upsert":
+                        self.assertEqual(rows["other"]["Price"], "$500")
+                    else:
+                        self.assertNotIn("other", rows)
+                    self.assertEqual(rows["current"]["Logo_File"], "current.png")
+                    for field in ("Price", "Features", "Pros", "Unique_Value"):
+                        self.assertEqual(rows["current"][field], "")
+
+    @patch("Apply_Publications.download_catalog")
+    def test_legacy_deduplication_requires_more_than_a_shared_vendor(self, download):
+        current = {"toolId": "editor", "name": "Editor", "description": "New",
+                   "website": "https://vendor.example/editor"}
+        download.return_value = {"catalogVersion": "v1", "tools": [current]}
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            for kind in ("upsert", "backfill"):
+                with self.subTest(kind=kind):
+                    write_rows([
+                        {"Name": "Editor", "Tool_link": "https://vendor.example", "Price": "$90"},
+                        {"Name": "Other", "Tool_link": "https://vendor.example/other"},
+                        {"Name": "Editor", "Tool_link": "https://separate.example"},
+                    ], dataset)
+                    before = dataset.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "stable tool id"):
+                        apply_upsert(dict(current, toolId=""), dataset)
+                    self.assertEqual(dataset.read_bytes(), before)
+                    if kind == "upsert":
+                        apply_upsert(current, dataset)
+                    else:
+                        apply_backfill({"catalogVersion": "v1"}, dataset)
+                    rows = read_rows(dataset)
+                    self.assertCountEqual([r["Tool_link"] for r in rows], [
+                        current["website"], "https://vendor.example/other", "https://separate.example",
+                    ])
+                    self.assertFalse(any(r["Price"] for r in rows))
 
     @patch("Apply_Publications.download_catalog")
     def test_backfill_replaces_dataset_and_honours_catalogue_version(self, download):
