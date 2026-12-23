@@ -1,4 +1,5 @@
 import csv
+import gzip
 import json
 import tempfile
 import unittest
@@ -10,9 +11,12 @@ from Advisor_Publication_Callback import requested_before_catalog
 from Apply_Publications import (
     apply_backfill,
     apply_upsert,
+    download_catalog,
     parse_payload,
+    read_rows,
     validate_catalog_url,
     write_catalog_state,
+    write_rows,
 )
 from Catalog_Publication_Poll import (
     build_backfill_payload,
@@ -20,6 +24,24 @@ from Catalog_Publication_Poll import (
     read_applied_version,
 )
 from Normalise_Workflow_Key import normalise_secret
+from Wait_For_Advisor_Deploy import deployment_matches
+
+
+PUBLIC_VERSION = "0123456789abcdef"
+PUBLIC_URL = (
+    "https://firebasestorage.googleapis.com/v0/b/"
+    "ai-discovery-platform-public-artifacts/o/catalog%2F"
+    f"tool-catalog-{PUBLIC_VERSION}-20260925T231234123Z-abcd1234.json?alt=media"
+)
+
+
+def public_document(url=PUBLIC_URL):
+    return {"fields": {
+        "version": {"stringValue": PUBLIC_VERSION},
+        "downloadUrl": {"stringValue": url},
+        "toolCount": {"integerValue": "1"},
+        "generatedAt": {"timestampValue": "2026-09-25T23:12:34.123Z"},
+    }}
 
 
 class PublicationSyncTests(unittest.TestCase):
@@ -56,6 +78,63 @@ class PublicationSyncTests(unittest.TestCase):
             self.assertEqual(rows[0]["Name"], "Renamed")
             self.assertIn("Research", rows[0]["Features"])
             self.assertEqual(rows[0]["Tool_ID"], "tool-1")
+
+    @patch("Apply_Publications.download_catalog")
+    def test_snapshot_does_not_resurrect_old_prices_or_claims(self, download):
+        current = {"id": "current", "name": "Current", "description": "Latest",
+                   "website": "https://shared.example/current"}
+        download.return_value = {"catalogVersion": "v1", "tools": [current]}
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            for kind in ("upsert", "backfill"):
+                with self.subTest(kind=kind):
+                    write_rows([
+                        {"Name": "Sibling", "Tool_ID": "other", "Price": "$500",
+                         "Tool_link": "https://shared.example/other", "Logo_File": "other.png"},
+                        {"Name": "Current", "Tool_ID": "current", "Price": "$10",
+                         "Features": "Export", "Pros": "Cheap", "Unique_Value": "Old",
+                         "Logo_File": "current.png"},
+                    ], dataset)
+                    if kind == "upsert":
+                        apply_upsert(current, dataset)
+                    else:
+                        apply_backfill({"catalogVersion": "v1", "toolCount": 1}, dataset)
+                    rows = {r["Tool_ID"]: r for r in read_rows(dataset)}
+                    if kind == "upsert":
+                        self.assertEqual(rows["other"]["Price"], "$500")
+                    else:
+                        self.assertNotIn("other", rows)
+                    self.assertEqual(rows["current"]["Logo_File"], "current.png")
+                    for field in ("Price", "Features", "Pros", "Unique_Value"):
+                        self.assertEqual(rows["current"][field], "")
+
+    @patch("Apply_Publications.download_catalog")
+    def test_legacy_deduplication_requires_more_than_a_shared_vendor(self, download):
+        current = {"toolId": "editor", "name": "Editor", "description": "New",
+                   "website": "https://vendor.example/editor"}
+        download.return_value = {"catalogVersion": "v1", "tools": [current]}
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            for kind in ("upsert", "backfill"):
+                with self.subTest(kind=kind):
+                    write_rows([
+                        {"Name": "Editor", "Tool_link": "https://vendor.example", "Price": "$90"},
+                        {"Name": "Other", "Tool_link": "https://vendor.example/other"},
+                        {"Name": "Editor", "Tool_link": "https://separate.example"},
+                    ], dataset)
+                    before = dataset.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "stable tool id"):
+                        apply_upsert(dict(current, toolId=""), dataset)
+                    self.assertEqual(dataset.read_bytes(), before)
+                    if kind == "upsert":
+                        apply_upsert(current, dataset)
+                    else:
+                        apply_backfill({"catalogVersion": "v1"}, dataset)
+                    rows = read_rows(dataset)
+                    self.assertCountEqual([r["Tool_link"] for r in rows], [
+                        current["website"], "https://vendor.example/other", "https://separate.example",
+                    ])
+                    self.assertFalse(any(r["Price"] for r in rows))
 
     @patch("Apply_Publications.download_catalog")
     def test_backfill_replaces_dataset_and_honours_catalogue_version(self, download):
@@ -97,6 +176,96 @@ class PublicationSyncTests(unittest.TestCase):
     def test_backfill_rejects_non_commai_storage_urls(self):
         with self.assertRaises(ValueError):
             validate_catalog_url("https://attacker.example/catalog.json")
+
+    @patch("Apply_Publications.urlopen")
+    def test_poll_and_apply_current_public_artifact(self, request):
+        url = PUBLIC_URL + "&token=fixture"
+        metadata = parse_catalog_metadata(public_document(url))
+        backfill = build_backfill_payload(metadata)["backfill"]
+        self.assertFalse(backfill["allowLegacyUnversioned"])
+        catalog = {
+            "catalogVersion": PUBLIC_VERSION,
+            "tools": [{"id": "new", "name": "New", "description": "Example"}],
+        }
+        response = request.return_value.__enter__.return_value
+        response.read.return_value = gzip.compress(json.dumps(catalog).encode())
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            self.assertEqual(apply_backfill(backfill, dataset), 1)
+            with dataset.open(newline="", encoding="utf-8") as handle:
+                self.assertEqual(next(csv.DictReader(handle))["Tool_ID"], "new")
+        self.assertEqual(request.call_args.args[0].full_url, url)
+
+    @patch("Apply_Publications.urlopen")
+    def test_poll_and_dispatch_reject_untrusted_or_mismatched_sources(self, request):
+        for url in (
+            PUBLIC_URL.replace("https:", "http:"),
+            PUBLIC_URL.replace("googleapis.com", "googleapis.com.example"),
+            PUBLIC_URL.replace("googleapis.com", "googleapis.com:1234"),
+            PUBLIC_URL.replace("https://", "https://user@"),
+            PUBLIC_URL.replace("-public-artifacts", "-untrusted"),
+            PUBLIC_URL.replace("tool-catalog", "tool-index"),
+            PUBLIC_URL.replace("%2F", "%252F"),
+            PUBLIC_URL.replace("%2F", "%2F..%2F"),
+            PUBLIC_URL.replace(PUBLIC_VERSION, "f" * 16),
+            PUBLIC_URL.replace("-20260925T231234123Z-abcd1234", ""),
+            PUBLIC_URL.replace("abcd1234.json", "anything.json"),
+            PUBLIC_URL.replace("alt=media", "alt=json"),
+            PUBLIC_URL + "&alt=media",
+            PUBLIC_URL + "#fragment",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    parse_catalog_metadata(public_document(url))
+                with self.assertRaises(ValueError):
+                    download_catalog(url, PUBLIC_VERSION)
+        request.assert_not_called()
+
+    @patch("Apply_Publications.urlopen")
+    def test_invalid_public_artifact_never_overwrites_existing_dataset(self, request):
+        backfill = build_backfill_payload(parse_catalog_metadata(public_document()))["backfill"]
+        backfill["allowLegacyUnversioned"] = True
+        response = request.return_value.__enter__.return_value
+        tool = {"id": "one", "name": "One", "description": "Example"}
+        with tempfile.TemporaryDirectory() as folder:
+            dataset = Path(folder) / "tools.csv"
+            dataset.write_text("unchanged", encoding="utf-8")
+            for body in (
+                {"tools": [tool]},
+                {"catalogVersion": "f" * 16, "tools": [tool]},
+                {"catalogVersion": PUBLIC_VERSION, "tools": []},
+            ):
+                response.read.return_value = json.dumps(body).encode()
+                with self.assertRaises(ValueError):
+                    apply_backfill(backfill, dataset)
+                self.assertEqual(dataset.read_text(encoding="utf-8"), "unchanged")
+
+    def test_deployment_requires_both_exact_verified_manifests(self):
+        tools = {"rows": 2, "built_at": "a", "catalog_version": PUBLIC_VERSION}
+        claims = {"tools": 2, "claims": 8, "built_at": "b"}
+        health = {
+            "ok": True,
+            "items": 2,
+            "vectors_loaded": True,
+            "index_manifest": {**tools, "verified": True},
+            "claim_index": {
+                "loaded": True, "claims": 8,
+                "manifest": {**claims, "verified": True},
+            },
+        }
+        self.assertTrue(deployment_matches(health, tools, claims))
+        for change in (
+            {"items": 1},
+            {"vectors_loaded": False},
+            {"index_manifest": {**tools, "verified": False}},
+            {"index_manifest": {**tools, "verified": True, "catalog_version": "old"}},
+            {"claim_index": {**health["claim_index"], "loaded": False}},
+            {"claim_index": {**health["claim_index"], "manifest": {
+                **claims, "verified": True, "built_at": "old",
+            }}},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(deployment_matches({**health, **change}, tools, claims))
 
     def test_public_metadata_becomes_a_bounded_recovery_payload(self):
         metadata = parse_catalog_metadata({

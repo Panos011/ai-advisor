@@ -9,9 +9,10 @@ leave newly published tools missing from Advisor indefinitely.
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 from urllib.request import Request, urlopen
+
+from Catalog_Source import LEGACY_BUCKET, VERSION_PATTERN, validate_catalog_url
 
 
 CATALOG_METADATA_URL = (
@@ -19,7 +20,6 @@ CATALOG_METADATA_URL = (
     "databases/(default)/documents/catalogMetadata/current"
 )
 DEFAULT_STATE = "index/catalog_publication.json"
-VERSION_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 
 
 def firestore_value(value):
@@ -54,11 +54,7 @@ def parse_catalog_metadata(document):
     ).strip()
     if not VERSION_PATTERN.fullmatch(version):
         raise ValueError("Catalogue metadata has an invalid version.")
-    if not download_url.startswith(
-        "https://firebasestorage.googleapis.com/v0/b/"
-        "ai-discovery-platform.firebasestorage.app/o/catalog%2Ftool-catalog-"
-    ):
-        raise ValueError("Catalogue metadata has an unexpected download URL.")
+    validate_catalog_url(download_url, version)
     if tool_count < 1:
         raise ValueError("Catalogue metadata has no active tools.")
     if not generated_at:
@@ -91,6 +87,7 @@ def read_applied_version(path=DEFAULT_STATE):
 
 def build_backfill_payload(metadata):
     version = metadata["version"]
+    bucket = validate_catalog_url(metadata["downloadUrl"], version)
     return {
         "backfill": {
             "runId": f"scheduled-{version}",
@@ -100,7 +97,7 @@ def build_backfill_payload(metadata):
             "catalogGeneratedAt": metadata["generatedAt"],
             "toolCount": metadata["toolCount"],
             "settlePending": True,
-            "allowLegacyUnversioned": True,
+            "allowLegacyUnversioned": bucket == LEGACY_BUCKET,
         }
     }
 
