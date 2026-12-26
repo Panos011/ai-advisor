@@ -5548,17 +5548,24 @@ WORKFLOW_EVIDENCE_SCHEMA["properties"]["selected"]["items"] = {
 # by asking the provider to encode claim references with punctuation.
 STAGE_EVIDENCE_SCHEMA = deepcopy(WORKFLOW_EVIDENCE_SCHEMA)
 _STAGE_REQUIREMENTS = STAGE_EVIDENCE_SCHEMA["properties"]["intent"]["properties"]["requirements"]
+_STAGE_REQUIREMENTS.update(minItems=1, maxItems=8)
 _STAGE_REQUIREMENTS["items"]["properties"]["id"]["enum"] = [f"r{i}" for i in range(1, 9)]
 _STAGE_SELECTION = STAGE_EVIDENCE_SCHEMA["properties"]["selected"]["items"]["properties"]
 _STAGE_SELECTION["checks"] = deepcopy(WORKFLOW_RANK_SCHEMA["properties"]["selected"]["items"]["properties"]["checks"])
+_STAGE_SELECTION["checks"].update(minItems=1, maxItems=8)
 _STAGE_CHECK_FIELDS = _STAGE_SELECTION["checks"]["items"]["properties"]
+# Only emit checks with evidence. Omitted requirements are restored as
+# unknown by validated_requirement_assessments, not dropped from the plan.
+_STAGE_CHECK_FIELDS["status"]["enum"] = ["supported", "partial", "unsupported"]
+_STAGE_CHECK_FIELDS["refs"].update(minItems=1, maxItems=3)
 _STAGE_CHECK_FIELDS["req"] = deepcopy(_STAGE_REQUIREMENTS["items"]["properties"]["id"])
 _STAGE_CHECK = re.compile(r"([1-8])([+~-])(c[0-9]+(?:,c[0-9]+){0,2})|([1-8])\?")
 
 
-def _stage_rank_schema(refs: dict[int, dict[str, str]]) -> dict[str, Any]:
+def _stage_rank_schema(refs: dict[int, dict[str, str]], limit: int = 8) -> dict[str, Any]:
     """Constrain generated IDs without leaking one stage's choices into another."""
     schema = deepcopy(STAGE_EVIDENCE_SCHEMA)
+    schema["properties"]["selected"]["maxItems"] = min(limit, len(refs))
     fields = schema["properties"]["selected"]["items"]["properties"]
     if refs:
         fields["id"]["enum"] = list(refs)
@@ -5570,6 +5577,15 @@ def _stage_rank_schema(refs: dict[int, dict[str, str]]) -> dict[str, Any]:
     return schema
 
 
+def _unique_stage_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # JSON's usual last-write-wins behaviour could hide a negative check.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        note_degradation("rank_stage_duplicate_key")
+        raise ValueError("Ambiguous stage JSON")
+    return result
+
+
 def _expand_stage_rank(data: dict[str, Any]) -> None:
     """Restore the existing rank contract before normal validation and scoring.
 
@@ -5579,26 +5595,34 @@ def _expand_stage_rank(data: dict[str, Any]) -> None:
     """
     intent = data.get("intent")
     requirements = intent.get("requirements") if isinstance(intent, dict) else None
-    if isinstance(requirements, list):
-        for i, entry in enumerate(requirements):
-            if isinstance(entry, dict):
-                continue
-            match = isinstance(entry, str) and re.fullmatch(
-                r"(r[1-8])\s+(required|preferred)\s*:\s*(\S.*)", entry.strip(), re.DOTALL
-            )
-            if not match:
-                raise ValueError("Invalid stage requirement")
-            rid, importance, statement = match.groups()
-            requirements[i] = {"id": rid, "importance": importance, "statement": statement}
-    selected = data["selected"]
     if not isinstance(requirements, list) or not 1 <= len(requirements) <= 8:
+        note_degradation("rank_stage_requirements_count")
         raise ValueError("Invalid stage requirements")
+    for i, entry in enumerate(requirements):
+        if isinstance(entry, dict):
+            continue
+        match = isinstance(entry, str) and re.fullmatch(
+            r"(r[1-8])\s+(required|preferred)\s*:\s*(\S.*)", entry.strip(), re.DOTALL
+        )
+        if not match:
+            note_degradation("rank_stage_requirement_format")
+            raise ValueError("Invalid stage requirement")
+        rid, importance, statement = match.groups()
+        requirements[i] = {"id": rid, "importance": importance, "statement": statement}
+    selected = data["selected"]
+    if len(selected) > 8:
+        note_degradation("rank_stage_selection_count")
+        raise ValueError("Excess stage selections")
     requirement_ids = set()
     for item in requirements:
         rid = item.get("id")
-        if (not isinstance(rid, str) or not re.fullmatch(r"r[1-8]", rid) or rid in requirement_ids
+        if isinstance(rid, str) and rid in requirement_ids:
+            note_degradation("rank_stage_requirement_duplicate")
+            raise ValueError("Duplicate stage requirement")
+        if (not isinstance(rid, str) or not re.fullmatch(r"r[1-8]", rid)
                 or item.get("importance") not in ("required", "preferred")
                 or not isinstance(item.get("statement"), str) or not item["statement"].strip()):
+            note_degradation("rank_stage_requirement_format")
             raise ValueError("Invalid stage requirement")
         requirement_ids.add(rid)
     if not any(item["importance"] == "required" for item in requirements):
@@ -5611,7 +5635,8 @@ def _expand_stage_rank(data: dict[str, Any]) -> None:
     accepted = {}
     for entry in selected:
         if isinstance(entry, dict):
-            tool_id, checks = entry.get("id"), entry.get("checks")
+            tool_id = entry.get("id")
+            checks = entry.get("checks", entry.get("requirement_assessments"))
         else:
             match = isinstance(entry, str) and re.fullmatch(r"([0-9]{1,12})\s*:(.*)", entry.strip(), re.DOTALL)
             if not match:
@@ -5626,6 +5651,9 @@ def _expand_stage_rank(data: dict[str, Any]) -> None:
             note_degradation("rank_stage_selection_duplicate")
             continue
         selected_ids.add(tool_id)
+        if isinstance(entry, dict) and "checks" in entry and "requirement_assessments" in entry:
+            note_degradation("rank_stage_ambiguous_fields")
+            continue
         if not isinstance(checks, list):
             note_degradation("rank_stage_check_format")
             continue
@@ -5633,6 +5661,7 @@ def _expand_stage_rank(data: dict[str, Any]) -> None:
         if checks is not None:
             accepted[tool_id] = {"id": tool_id, "checks": checks}
     if selected and not accepted:
+        note_degradation("rank_stage_no_usable_rows")
         raise ValueError("No usable stage selections")
     data["selected"] = list(accepted.values())
 
@@ -5644,6 +5673,9 @@ def _validated_stage_checks(checks: list[Any], requirement_ids: set[str]) -> lis
     Explicitly flag partial results so none are cached or timed as verified.
     Never include provider text or individual IDs in the diagnostics.
     """
+    if len(checks) > len(requirement_ids):
+        note_degradation("rank_stage_check_count")
+        return None
     normalized = []
     seen = set()
     for check in checks:
@@ -5656,15 +5688,32 @@ def _validated_stage_checks(checks: list[Any], requirement_ids: set[str]) -> lis
         if not isinstance(check, dict):
             note_degradation("rank_stage_check_format")
             return None
+        # A JSON-only fallback can use the original assessment field names.
+        # Never pick between two aliases or infer missing IDs from array order.
+        if "requirement_id" in check or "evidence_claim_ids" in check:
+            if "req" in check or "refs" in check:
+                note_degradation("rank_stage_ambiguous_fields")
+                return None
+            check = {"req": check.get("requirement_id"), "status": check.get("status"),
+                     "refs": check.get("evidence_claim_ids")}
         req, status, refs = check.get("req"), check.get("status"), check.get("refs")
         if not isinstance(req, str) or req not in requirement_ids or req in seen:
             note_degradation("rank_stage_check_requirement")
             return None
-        if status not in _STAGE_CHECK_FIELDS["status"]["enum"] or not isinstance(refs, list):
+        # Legacy and JSON-only replies can still explicitly say unknown.
+        if not isinstance(refs, list) or (
+            status != "unknown" and status not in _STAGE_CHECK_FIELDS["status"]["enum"]
+        ):
             note_degradation("rank_stage_check_status")
             return None
-        if (len(refs) != 0 if status == "unknown" else not 1 <= len(refs) <= 3):
+        if (status == "unknown" and refs) or (status != "unknown" and not 1 <= len(refs) <= 3):
             note_degradation("rank_stage_check_ref_count")
+            if status == "unknown":
+                note_degradation("rank_stage_check_ref_unknown")
+            elif not refs:
+                note_degradation("rank_stage_check_ref_missing")
+            else:
+                note_degradation("rank_stage_check_ref_excess")
             return None
         if not all(isinstance(ref, str) and re.fullmatch(r"c[0-9]+", ref) for ref in refs):
             note_degradation("rank_stage_check_ref_format")
@@ -6060,9 +6109,16 @@ class RecommendationService:
         # Same pattern for strict structured outputs: assume json_schema works and
         # downgrade to json_object for the process if the model rejects it.
         self._json_schema_supported = True
+        # A rejected dynamic ranking schema must not downgrade ordinary chat.
+        self._workflow_schema_supported = True
+
+    def _supports_schema(self, name: str) -> bool:
+        return self._json_schema_supported and (
+            name != "workflow_evidence" or self._workflow_schema_supported
+        )
 
     def _structured_format(self, name: str, schema: dict[str, Any]) -> dict[str, Any]:
-        if not self._json_schema_supported:
+        if not self._supports_schema(name):
             return {"type": "json_object"}
         return {
             "type": "json_schema",
@@ -6070,12 +6126,11 @@ class RecommendationService:
         }
 
     def _create_with_format_fallback(self, **kwargs: Any) -> Any:
-        """Run the completion, downgrading json_schema -> json_object once per
-        process if the model rejects structured outputs, so a strict schema can
-        never hard-fail a request that json_object used to serve."""
+        """Keep the existing format fallback, isolated for workflow evidence."""
         response_format = kwargs.get("response_format") or {}
         if response_format.get("type") == "json_schema":
-            if not self._json_schema_supported:
+            name = response_format.get("json_schema", {}).get("name", "")
+            if not self._supports_schema(name):
                 kwargs = {**kwargs, "response_format": {"type": "json_object"}}
             else:
                 try:
@@ -6089,11 +6144,15 @@ class RecommendationService:
                     if not schema_error:
                         raise
                     logger.warning(
-                        "Model rejected json_schema response_format; using json_object for this process (%s)",
+                        "Model rejected json_schema response_format; using json_object for %s (%s)",
+                        "workflow evidence" if name == "workflow_evidence" else "this process",
                         type(exc).__name__,
                     )
                     self.metrics.increment("json_schema_unsupported")
-                    self._json_schema_supported = False
+                    if name == "workflow_evidence":
+                        self._workflow_schema_supported = False
+                    else:
+                        self._json_schema_supported = False
                     kwargs = {**kwargs, "response_format": {"type": "json_object"}}
         return self.client.chat.completions.create(**kwargs)
 
@@ -6351,6 +6410,7 @@ class RecommendationService:
                              and not exclude_tools and not user_context
                              and _progress_callback.get() is None
                              and _catalogue_stage(q, retrieve_k, final_k, mode))
+        grounded_stage = workflow_rank and self.settings.workflow_rank_format == "stage_v1"
         mode = normalize_mode(mode)
         personalization = normalize_user_context(user_context)
         if personalization:
@@ -6728,7 +6788,7 @@ class RecommendationService:
         if workflow_rank:
             cache_key = f"workflow-{self.settings.workflow_rank_format}-v1:" + cache_key
             if self.settings.workflow_rank_format == "stage_v1":
-                cache_key = "stage-citations-v4:" + cache_key
+                cache_key = "stage-citations-v5:" + cache_key
             if self.settings.lean_ranking and self.settings.workflow_rank_format == "evidence":
                 cache_key = "lean:" + cache_key
         # Personalization changes the result (owned/avoid tools excluded, ranker
@@ -6759,9 +6819,12 @@ class RecommendationService:
         try:
             vec = self.embed([retrieval_query])
         except Exception as exc:
-            logger.info("Embedding unavailable; served keyword recommendation fallback (%s)", type(exc).__name__)
+            logger.info("Embedding unavailable (%s)", type(exc).__name__)
             self.metrics.increment("embedding_fallbacks")
             note_degradation("embedding_unavailable_keyword_recommendation")
+            if grounded_stage:
+                # Even older clients must not mistake keyword order for a verified ranking.
+                return {"hits": [], "message": "Stage ranking unavailable. Use catalogue matching."}
             broad_filter_required = (
                 local_only_required
                 or no_cloud_required
@@ -7159,7 +7222,7 @@ class RecommendationService:
             retrieval_query, candidates, effective_final_k, mode=mode,
             personalization=personalization, workflow_rank=workflow_rank,
         )
-        if workflow_rank and self.settings.workflow_rank_format == "stage_v1" and selected:
+        if grounded_stage and selected:
             # The compiler consumes ordered tool IDs as support for this job,
             # not the full evidence matrix. A negative, a preference alone or
             # an unsubstantiated match must never earn that signal.
@@ -7183,6 +7246,13 @@ class RecommendationService:
         if not final_hits:
             if selected:
                 note_degradation("rank_no_eligible_hits")
+            self.metrics.increment("llm_rank_fallbacks")
+            note_degradation("llm_rank_unused_retrieval_order")
+            if grounded_stage:
+                # Let the compiler solve independently against the catalogue.
+                # This result is degraded and must not seed the next request.
+                return {"hits": [], "message": "Stage ranking unavailable. Use catalogue matching.",
+                        "intent": advisor_intent, "personalized": False}
             final_hits = [
                 enrich_hit(
                     {
@@ -7202,9 +7272,6 @@ class RecommendationService:
                 if not no_cloud_required or is_strict_no_cloud_tool(self.store.meta[int(candidate["id"])])
                 if not self_hosted_required or is_self_hosted_tool(self.store.meta[int(candidate["id"])])
             ]
-            self.metrics.increment("llm_rank_fallbacks")
-            note_degradation("llm_rank_unused_retrieval_order")
-
         if exclude_ref_names:
             kept = [
                 hit for hit in final_hits
@@ -9071,19 +9138,15 @@ class RecommendationService:
         check_instruction = "For every relevant tool give only id and checks, one per requirement. "
         if stage:
             check_instruction = (
-                'Use objects for requirements, e.g. {"id":"r1","statement":"Draft a caption",'
-                '"importance":"required"}. Use a unique r1...r8 for each. '
-                "Mark the stage job required. Select each tool once using its exact candidate id. "
-                "Evaluate every requirement. Omit unknown checks only; the server restores "
-                "them as unknown. Include every partial or negative check with evidence. "
-                "Focus on the specific stage; use the workflow outcome only as context. "
+                'Nonempty goal. 1-8 unique requirements like {"id":"r1","statement":"Draft a caption",'
+                '"importance":"required"}. The stage job is required; the outcome is context. '
+                "Use exact tool ids. Include every evidenced check once (server restores unknowns). "
             )
             check_rules = (
-                "Claims map exact IDs to [source field, quote]. Use concise intent phrases. "
-                "Use one check per assessed requirement. Use its exact id as req. "
-                "For supported, partial or unsupported use 1-3 exact claim IDs for this tool as refs. "
-                "For unknown omit the check or use empty refs. Only select tools supported "
-                "or partially supported on at least one required function, not preferences alone. "
+                'Check shape: {"req":"r1","status":"supported","refs":["<claim id>"]}. '
+                "Claims map IDs to [field,quote]. Cite 1-3 distinct keys from this tool's own claims. "
+                "A missing feature mention is not evidence against it. Select only supported or partial "
+                "matches to a required function, not preferences. "
             )
         compact = evidence or (workflow_rank and self.settings.workflow_rank_format == "compact")
         if compact and not evidence:
@@ -9104,6 +9167,14 @@ class RecommendationService:
             _rank_started = time.perf_counter()
             with self.metrics.timer("openai.rank_ms"):
                 prompt_candidates = [compact_rank_candidate(c) for c in candidates]
+                if stage:
+                    # A tool with no citable claims cannot satisfy a stage. Do
+                    # not force the provider to choose another tool's sources.
+                    prompt_candidates = [tool for tool in prompt_candidates if tool["evidence_claims"]]
+                    if not prompt_candidates:
+                        note_degradation("rank_no_supported_claims")
+                        return [], None
+                    select_instruction = f"Select 0-{min(final_k, len(prompt_candidates))} distinct tools; never pad."
                 # Shorten only identifiers in the model's private wire format.
                 # Keep every quote, assessment and ranking rule. References are
                 # unique across the request and never cached or returned.
@@ -9133,10 +9204,15 @@ class RecommendationService:
                                 "Requirements are open-vocabulary natural-language claims; never round them into a preset product category or capability ID.\n"
                                 "1a. Distinguish doing the job from planning, describing, connecting, or monitoring the job. "
                                 "For example, software that plans coding work does not thereby generate a working application.\n"
-                                "1b. For every selected tool, assess EVERY requirement as supported, partial, unsupported, or unknown. "
-                                "Supported, partial, and unsupported assessments MUST cite one or more evidence_claim IDs supplied for that same tool. "
-                                "If no exact claim supports the conclusion, use unknown. Never use product knowledge from memory.\n"
-                                "1c. Rank required-requirement coverage first, preferred coverage second, then practical tradeoffs. "
+                                + (
+                                    "1b. Assess every requirement. Emit supported, partial or unsupported only with exact "
+                                    "evidence. If unknown, omit the check, never the requirement. Never rely on memory.\n"
+                                    if stage else
+                                    "1b. For every selected tool, assess EVERY requirement as supported, partial, unsupported, or unknown. "
+                                    "Supported, partial, and unsupported assessments MUST cite one or more evidence_claim IDs supplied for that same tool. "
+                                    "If no exact claim supports the conclusion, use unknown. Never use product knowledge from memory.\n"
+                                )
+                                + "1c. Rank required-requirement coverage first, preferred coverage second, then practical tradeoffs. "
                                 "A direct answer must outrank an adjacent tool even when the adjacent tool sounds topically similar.\n"
                                 "2. Evaluate only based on how well each tool's supplied catalogue claims match the user's stated needs.\n"
                                 "3. Do not favour tools based on popularity, brand recognition or how often you have seen them in training data.\n"
@@ -9157,7 +9233,8 @@ class RecommendationService:
                                     "Return JSON with intent (goal, inputs, outputs, requirements with id r1...r8, "
                                     "statement and required/preferred importance) and selected tools. "
                                     f"{check_instruction}{check_rules}"
-                                    "Keep the full shortlist and all requirements; omit only presentation copy."
+                                    + ("Preserve all requirements even when no tool qualifies." if stage else
+                                       "Keep the full shortlist and all requirements; omit only presentation copy.")
                                     if evidence else
                                     "9. Each reason must be one or two complete sentences in the old ComAI style.\n"
                                     "10. Mention the practical feature match first; add a free tier, trial, or pricing note only when the candidate data supports it.\n"
@@ -9188,7 +9265,7 @@ class RecommendationService:
                     temperature=0.2,
                     response_format=self._structured_format(
                         "workflow_evidence" if evidence else "workflow_rank" if compact else "rank_selection",
-                        _stage_rank_schema(refs) if stage else WORKFLOW_EVIDENCE_SCHEMA if evidence
+                        _stage_rank_schema(refs, final_k) if stage else WORKFLOW_EVIDENCE_SCHEMA if evidence
                         else WORKFLOW_RANK_SCHEMA if compact else RANK_SELECTION_SCHEMA,
                     ),
                 )
@@ -9201,9 +9278,12 @@ class RecommendationService:
                 rank_phase = "truncated"
                 raise ValueError("Incomplete rank")
             rank_phase = "invalid_json"
-            data = json.loads(choice.message.content)
+            data = (json.loads(choice.message.content, object_pairs_hook=_unique_stage_fields)
+                    if stage else json.loads(choice.message.content))
             rank_phase = "invalid_shape"
             if not isinstance(data, dict) or not isinstance(data.get("selected"), list):
+                if stage:
+                    note_degradation("rank_stage_selection_format")
                 raise ValueError("Invalid selection")
             if stage:
                 _expand_stage_rank(data)
@@ -9222,6 +9302,7 @@ class RecommendationService:
                 candidate_by_id = {
                     int(candidate["id"]): candidate for candidate in candidates
                 }
+                issued_refs = {ref for claims in refs.values() for ref in claims} if stage else set()
                 normalized_selected = []
                 for original_index, raw in enumerate(selected):
                     if not isinstance(raw, dict):
@@ -9231,16 +9312,22 @@ class RecommendationService:
                     except (TypeError, ValueError):
                         continue
                     candidate = candidate_by_id.get(selected_id)
-                    if candidate is None:
+                    if candidate is None or (stage and selected_id not in refs):
                         if stage:
                             note_degradation("rank_invalid_candidates")
                         continue
                     item = dict(raw)
-                    if stage and any(ref not in refs[selected_id] for check in item["checks"]
-                                     for ref in check["refs"]):
-                        # validated_requirement_assessments discards foreign
-                        # references. Also prevent this rank becoming a cache hit.
-                        note_degradation("rank_stage_check_ref_owner")
+                    if stage:
+                        cited = {ref for check in item["checks"] for ref in check["refs"]}
+                        unowned = cited.difference(refs[selected_id])
+                        if unowned:
+                            note_degradation("rank_stage_check_ref_owner")
+                            # An invented reference gets no credit below. A reference
+                            # belonging to a *different candidate* makes the binding
+                            # ambiguous for this whole tool, even alongside a valid
+                            # citation. Restore its assessments as unknown.
+                            if not issued_refs.isdisjoint(unowned):
+                                item["checks"] = []
                     assessments = validated_requirement_assessments(
                         _evidence_checks(item, lean) if evidence and not stage else _rank_checks(item, compact),
                         intent, candidate,
