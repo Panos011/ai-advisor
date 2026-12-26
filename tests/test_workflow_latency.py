@@ -120,6 +120,164 @@ class CacheTests(TestCase):
 
 
 class RankingTests(TestCase):
+    def test_invalid_citations_drop_only_the_bad_tool_and_prevent_healthy_caching(self):
+        svc = service("stage_v1")
+        # The default second fixture is image-only and is filtered before ranking.
+        svc.store.meta[1]["Categories"] = svc.store.meta[0]["Categories"]
+        svc.store.meta[1]["Description"] = "Draft social posts for a marketing campaign"
+
+        def respond(**kw):
+            tools = json.loads(kw["messages"][1]["content"].split("Choose from these candidates:\n")[1])
+            self.assertGreaterEqual(len(tools), 2)
+            rows = [dict(id=tool["id"], checks=[
+                dict(req="r1", status="supported", refs=[next(iter(tool["claims"]))])
+            ]) for tool in tools[:2]]
+            rows[0]["checks"][0]["refs"] = ["not-a-reference"]
+            return reply({"intent": {"goal": "Draft", "requirements": [
+                dict(id="r1", statement="Draft", importance="required")]}, "selected": rows})
+
+        with patch.object(svc.client.chat.completions, "create", side_effect=respond) as create:
+            for run in (1, 2):
+                api.begin_degradation_tracking()
+                result = svc.recommend(self.query, 40, 8, mode="stack")
+                self.assertEqual(create.call_count, run)
+                self.assertEqual(api.current_degradation_reasons(), ["rank_stage_check_ref_format"])
+                self.assertTrue(result["hits"])
+
+    def test_mixed_evidence_preserves_only_intact_tools_in_order(self):
+        reqs = [dict(id=f"r{i}", statement="Task", importance="required") for i in range(1, 7)]
+        rows = [dict(id=i, checks=[dict(req=r["id"], status="supported", refs=["c7"])
+                                    for r in reqs]) for i in range(8)]
+        for check in [c for r in rows for c in r["checks"]][:14]:
+            check["refs"] = []
+        data = {"intent": {"requirements": reqs}, "selected": rows}
+        api.begin_degradation_tracking()
+        api._expand_stage_rank(data)
+        self.assertEqual([item["id"] for item in data["selected"]], [3, 4, 5, 6, 7])
+        self.assertEqual(api.current_degradation_reasons(), ["rank_stage_check_ref_count"])
+
+    def test_stage_schema_constrains_requirements_and_selection_boundaries(self):
+        svc = service("stage_v1")
+        svc.recommend(self.query, 40, 8, mode="stack")
+        request = svc.client.chat.completions.calls[0]
+        schema = request["response_format"]["json_schema"]
+        self.assertTrue(schema["strict"])
+        body = schema["schema"]["properties"]
+        requirement = body["intent"]["properties"]["requirements"]["items"]
+        self.assertEqual(requirement["type"], "object")
+        self.assertEqual(requirement["properties"]["id"]["enum"], [f"r{i}" for i in range(1, 9)])
+        selection = body["selected"]["items"]
+        self.assertEqual(selection["type"], "object")
+        self.assertEqual(selection["properties"]["id"]["type"], "integer")
+        citation = selection["properties"]["checks"]["items"]
+        self.assertEqual(citation["type"], "object")
+        self.assertEqual(citation["required"], ["req", "status", "refs"])
+        self.assertEqual(citation["properties"]["req"], requirement["properties"]["id"])
+        self.assertEqual(citation["properties"]["refs"]["items"]["type"], "string")
+        self.assertEqual(citation["properties"]["status"]["enum"], ["supported", "partial", "unsupported", "unknown"])
+        self.assertNotIn("toolID:checks", request["messages"][0]["content"])
+        original = api.WORKFLOW_EVIDENCE_SCHEMA["properties"]["intent"]["properties"]
+        self.assertNotIn("enum", original["requirements"]["items"]["properties"]["id"])
+
+    def test_structured_stage_rows_reject_duplicates_and_malformed_checks(self):
+        req = dict(id="r1", importance="required", statement="Draft")
+        row = dict(id=0, checks=["1+c1"])
+        for requirements, rows in [
+            ([req, req], [row]), ([dict(req, importance="optional")], [row]),
+            ([dict(req, id="r9")], [row]), ([req], [row, row]),
+            ([req], [dict(row, id=True)]), ([req], [dict(row, checks="1+c1")]),
+            ([req], [dict(row, checks=["1+c1", "1-c2"])]),
+            ([req], [dict(row, checks=["2+c1"])]), ([req], [dict(row, checks=[None])]),
+        ]:
+            with self.subTest(requirements=requirements, rows=rows), self.assertRaises(ValueError):
+                api._expand_stage_rank({"intent": {"requirements": requirements}, "selected": rows})
+
+    def test_stage_rows_retain_ids_statuses_and_full_text(self):
+        data = {"intent": {"requirements": ["r2 preferred: Export: CSV", "r1 required: Write posts"]},
+                "selected": ["1:1+c23 2-c2", "5:2~c4,c5 1+c6", "3:"]}
+        api._expand_stage_rank(data)
+        self.assertEqual(data["intent"]["requirements"], [
+            dict(id="r2", statement="Export: CSV", importance="preferred"),
+            dict(id="r1", statement="Write posts", importance="required")])
+        self.assertEqual(data["selected"], [
+            dict(id=1, checks=[dict(req="r1", status="supported", refs=["c23"]),
+                               dict(req="r2", status="unsupported", refs=["c2"])]),
+            dict(id=5, checks=[dict(req="r2", status="partial", refs=["c4", "c5"]),
+                               dict(req="r1", status="supported", refs=["c6"])]),
+            dict(id=3, checks=[])])
+
+    def test_structured_checks_cannot_grant_unproven_or_conflicting_support(self):
+        requirement = dict(id="r1", importance="required", statement="Test")
+        check = dict(req="r1", status="partial", refs=["c7"])
+        for checks in [[check, check], [dict(check, status="yes")], [dict(check, req="r7")],
+                       [dict(check, refs=[])], [dict(check, status="unknown")],
+                       [dict(check, refs=["c1","c2","c3","c4"])], [dict(check, refs=["not-a-ref"])]]:
+            with self.subTest(checks=checks), self.assertRaises(ValueError):
+                api._expand_stage_rank({"intent": {"requirements": [requirement]},
+                                        "selected": [{"id": 0, "checks": checks}]})
+
+    def test_ambiguous_stage_rows_degrade_instead_of_crediting_unproven_matches(self):
+        for req, selection in [
+            ("r1 required: Draft", "1:1+c1 1-c1"),
+            ("r1 required: Draft", "1:2+c1"),
+            ("r1 required: Draft", "1:1+invented"),
+            ("r1: Draft", "1:1+c1"),
+            ("r1 required: Draft", "broken"),
+        ]:
+            with self.subTest(req=req, selection=selection):
+                svc = service("stage_v1")
+                candidates = [svc._candidate_for_id(0, 1.0)]
+                svc.client.chat.completions.create = lambda **kw: reply({
+                    "intent": {"goal": "Draft", "requirements": [req]}, "selected": [selection]})
+                api.begin_degradation_tracking()
+                self.assertEqual(svc._rank_with_llm(self.query, candidates, 1, workflow_rank=True), ([], None))
+                self.assertIn("rank_invalid_shape", api.current_degradation_reasons())
+
+    def test_release_candidate_requires_exact_stateless_compiler_contract(self):
+        def capture(candidate, q=self.query, *, pool=40, size=8, mode="stack", **kwargs):
+            svc = service()
+            if candidate:
+                svc.settings = api.get_settings()
+            svc.recommend(q, pool, size, mode=mode, **kwargs)
+            return svc.client.chat.completions.calls[0]
+
+        baseline = capture(False)
+        candidate = capture(True)
+        self.assertEqual(candidate["model"], baseline["model"])
+        self.assertEqual(candidate["response_format"]["json_schema"]["name"], "workflow_evidence")
+        self.assertIn("server restores", candidate["messages"][0]["content"])
+        self.assertIn("lasting free option", candidate["messages"][0]["content"])
+        self.assertNotIn("free tier, free trial", candidate["messages"][0]["content"])
+        self.assertNotIn("lasting free option", baseline["messages"][0]["content"])
+        scoped = self.query.replace("Workflow outcome:", "Workstream: Marketing. Workflow outcome:")
+        self.assertEqual(capture(True, scoped)["response_format"]["json_schema"]["name"], "workflow_evidence")
+        self.assertLess(len(json.dumps(candidate)), len(json.dumps(baseline)))
+        for args in [dict(size=1), dict(mode="balanced"), dict(pool=80),
+                     dict(q="Build a marketing workflow"), dict(q=self.query + " extra"),
+                     dict(pre_routed=True), dict(conversation_id="other-session"),
+                     dict(history=[{"role": "user", "content": "First query"}]),
+                     dict(user_context={"owned_tools": ["Another"]})]:
+            with self.subTest(args=args):
+                self.assertEqual(capture(True, **args), capture(False, **args))
+
+    def test_stage_omissions_are_unknown_and_citations_do_not_cross_tools(self):
+        svc = service()
+        svc.settings = api.workflow_candidate(svc.settings)
+        candidates = [svc._candidate_for_id(i, 1.0) for i in range(2)]
+        def create(**kwargs):
+            tools = json.loads(kwargs["messages"][1]["content"].split("Choose from these candidates:\n")[1])
+            key = next(iter(tools[0]["claims"]))
+            return reply({"intent": {"goal": "Draft posts", "requirements": [
+                {"id": "r1", "statement": "Drafts posts", "importance": "required"},
+                {"id": "r2", "statement": "Client approval", "importance": "required"},
+            ]}, "selected": [{"id": 1, "checks": ["1+" + key]},
+                             {"id": 0, "checks": ["1+" + key]}]})
+        svc.client.chat.completions.create = create
+        ranked, _ = svc._rank_with_llm(self.query, candidates, 2, workflow_rank=True)
+        self.assertEqual([row["id"] for row in ranked], [0, 1])
+        self.assertEqual([[check["status"] for check in row["requirement_assessments"]]
+                          for row in ranked], [["supported", "unknown"], ["unknown", "unknown"]])
+
     def test_lean_checks_restore_exact_ids_and_statuses(self):
         self.assertEqual(api._evidence_checks({"checks": ["1+c2", "2~c1,c4", "3-c2", "4?",
                                                           "1+bad", "0+c3", "6+c1:?", "7+"]}, lean=True),
@@ -174,19 +332,27 @@ class RankingTests(TestCase):
         self.assertEqual(checks[0]["evidence_claim_ids"], ["c2", "c3"])
 
     def test_short_checks_keep_evidence_and_order_with_or_without_strict_schema(self):
-        def run(mode, strict=True):
+        def run(mode, strict=True, packed=False):
             svc = service(mode)
             svc._json_schema_supported = strict
             candidates = [svc._candidate_for_id(i, 1.0) for i in range(2)]
 
             def respond(**kwargs):
                 items = json.loads(kwargs["messages"][1]["content"].split("Choose from these candidates:\n")[1])
-                ref = items[0]["evidence_claims"][0]["id"]
+                ref = (next(iter(items[0]["claims"])) if mode == "stage_v1"
+                       else items[0]["evidence_claims"][0]["id"])
                 rows = []
+                if packed:
+                    return reply({"intent": {"goal": "Draft copy", "requirements": [
+                        "r1 required: Drafts posts", "r2 preferred: Exports to CSV"]},
+                        "selected": [f"{i}:1+{ref},{ref},c9999" for i in [1, 0]]})
                 for tool_id in [1, 0]:
                     # Same citation for both candidates. Only the owner can get credit.
                     check = {"status": "supported"}
-                    if mode == "evidence":
+                    if mode == "stage_v1":
+                        rows.append({"id": tool_id, "checks": [dict(req="r1", status="supported",
+                                                                    refs=[ref, ref, "c9999"])]})
+                    elif mode == "evidence":
                         rows.append({"id": tool_id, "checks": [f"r1:s:{ref},{ref},c9999"]})
                     elif mode == "compact":
                         check.update(req="r1", refs=[ref, ref, "invented"])
@@ -207,10 +373,13 @@ class RankingTests(TestCase):
         self.assertEqual(original, run("compact"))
         self.assertEqual(original, run("compact", strict=False))
         for strict in (True, False):
-            evidence = run("evidence", strict)
-            for row in evidence[0]:
-                self.assertTrue(row.pop("reason"))
-            self.assertEqual(original, evidence)
+            for mode in ("evidence", "stage_v1"):
+                evidence = run(mode, strict)
+                if mode == "stage_v1":
+                    self.assertEqual(evidence, run(mode, strict, packed=True))
+                for row in evidence[0]:
+                    self.assertTrue(row.pop("reason"))
+                self.assertEqual(original, evidence)
         ranked, _ = original
         self.assertEqual([row["id"] for row in ranked], [0, 1])
         self.assertEqual(ranked[1]["requirement_assessments"][0]["status"], "unknown")
