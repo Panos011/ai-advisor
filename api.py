@@ -7256,6 +7256,10 @@ class RecommendationService:
         if coding_intent and final_hits:
             final_hits = prioritize_coding_hits(final_hits)
 
+        # Exclusions and final constraints can remove every supported match.
+        # Don't let a transient empty ranking block recovery on the next request.
+        if workflow_rank and ranked and not final_hits:
+            note_degradation("rank_no_eligible_hits")
         if ranked and not current_degradation_reasons():
             self.recommend_cache.set(
                 cache_key, deepcopy({"hits": final_hits, "intent": advisor_intent})

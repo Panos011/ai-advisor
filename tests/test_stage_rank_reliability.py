@@ -114,6 +114,22 @@ class StageRankReliabilityTests(TestCase):
                 lambda refs: [self.row(0, refs[0])]):
             self.assertEqual(self.recommend(), (["Writerly"], []))
 
+    def test_excluding_every_ranked_tool_does_not_cache_an_empty_success(self):
+        with patch.object(api, "negated_tools", return_value=["Writerly"]):
+            with self.respond(lambda refs: [self.row(0, refs[0])]) as excluded:
+                names, reasons = self.recommend()
+                self.assertEqual(names, [])
+                self.assertIn("rank_no_eligible_hits", reasons)
+                self.assertEqual(excluded.call_count, 1)
+                self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+            with self.respond(lambda refs: [self.row(1, refs[1])]) as recovered:
+                names, reasons = self.recommend()
+                self.assertEqual(len(names), 1)
+                self.assertNotIn("Writerly", names)
+                self.assertEqual(reasons, [])
+                self.assertEqual(self.recommend(), (names, []))
+                self.assertEqual(recovered.call_count, 1)
+
     def test_unproven_shortlist_is_marked_degraded_not_cached_as_a_success(self):
         with self.respond(lambda refs: [self.row(0, refs[1])]) as create:
             for _ in range(2):
