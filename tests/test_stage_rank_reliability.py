@@ -109,6 +109,63 @@ class StageRankReliabilityTests(TestCase):
         self.assertNotIn("enum", original["id"])
         self.assertNotIn("enum", original["checks"]["items"]["properties"]["refs"]["items"])
 
+    def test_stage_request_caps_the_shortlist_and_evidence_before_generation(self):
+        with self.respond(lambda refs: [self.row(0, refs[0])]) as create:
+            self.recommend()
+        request = create.call_args.kwargs
+        schema = request["response_format"]["json_schema"]["schema"]["properties"]
+        reqs = schema["intent"]["properties"]["requirements"]
+        self.assertEqual((reqs["minItems"], reqs["maxItems"]), (1, 8))
+        tools = schema["selected"]
+        self.assertEqual(tools["maxItems"], 2)
+        checks = tools["items"]["properties"]["checks"]
+        self.assertEqual((checks["minItems"], checks["maxItems"]), (1, 8))
+        self.assertEqual(checks["items"]["properties"]["refs"]["maxItems"], 3)
+        self.assertNotIn("Keep the full shortlist", request["messages"][0]["content"])
+        self.assertNotIn("maxItems", api.WORKFLOW_EVIDENCE_SCHEMA["properties"]["selected"])
+
+    def test_citation_from_another_tool_cannot_piggyback_on_a_valid_reference(self):
+        def mixed(refs):
+            row = self.row(1, refs[1])
+            row["checks"][0]["refs"].append(refs[0])
+            return [row, self.row(0, refs[0])]
+
+        with self.respond(mixed) as create:
+            names, reasons = self.recommend()
+            self.assertIn("rank_stage_check_ref_owner", reasons)
+            self.assertEqual(names, ["Writerly"])
+            self.assertEqual(create.call_count, 1)
+            self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+
+    def test_stage_format_rejection_cannot_disable_chat_or_normal_ranking_schema(self):
+        fmt = self.svc._structured_format
+        with patch.object(self.svc.client.chat.completions, "create", side_effect=[
+            ValueError("response_format rejected"), reply({"selected": []}),
+        ]) as create:
+            self.svc._create_with_format_fallback(
+                response_format=fmt("workflow_evidence", api.STAGE_EVIDENCE_SCHEMA))
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(create.call_args.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual(fmt("workflow_evidence", api.STAGE_EVIDENCE_SCHEMA)["type"], "json_object")
+        for name, schema in [("rank_selection", api.RANK_SELECTION_SCHEMA),
+                             ("chat_reply", api.MESSAGE_ONLY_SCHEMA)]:
+            self.assertTrue(fmt(name, schema)["json_schema"]["strict"])
+
+    def test_explicit_legacy_fields_recover_without_inferring_status_or_ids(self):
+        def legacy(refs):
+            return [dict(id=0, requirement_assessments=[
+                dict(requirement_id="r1", status="partial", evidence_claim_ids=[refs[0]]),
+                dict(requirement_id="r2", status="unsupported", evidence_claim_ids=[refs[0]]),
+            ])]
+        with self.respond(legacy) as create:
+            api.begin_degradation_tracking()
+            result = self.svc.recommend(self.query, 40, 8, mode="stack")
+            self.assertEqual(api.current_degradation_reasons(), [])
+            self.assertEqual([a["status"] for a in result["hits"][0]["requirement_assessments"]],
+                             ["partial", "unsupported"])
+            self.assertEqual(self.recommend(), (["Writerly"], []))
+            self.assertEqual(create.call_count, 1)
+
     def test_exclusion_never_pads_a_ranked_stage_with_unchecked_tools(self):
         with patch.object(api, "negated_tools", return_value=["Other vendor"]), self.respond(
                 lambda refs: [self.row(0, refs[0])]):
@@ -129,6 +186,111 @@ class StageRankReliabilityTests(TestCase):
                 self.assertEqual(reasons, [])
                 self.assertEqual(self.recommend(), (names, []))
                 self.assertEqual(recovered.call_count, 1)
+
+    def test_bad_stage_envelopes_fail_closed_and_recover_on_next_request(self):
+        row = self.row(0, "c1")
+        job = self.intent["requirements"][0]
+        duplicate = reply({})
+        duplicate.choices[0].message.content = '{"selected":[],"selected":[{}]}'
+        cases = [
+            ("rank_stage_duplicate_key", duplicate),
+            ("rank_stage_requirements_count", reply(dict(intent=dict(self.intent, requirements=[]), selected=[row]))),
+            ("rank_stage_requirement_duplicate", reply(dict(
+                intent=dict(self.intent, requirements=[job, job]), selected=[row]))),
+            ("rank_stage_requirement_format", reply(dict(
+                intent=dict(self.intent, requirements=[dict(job, statement=" ")]), selected=[row]))),
+            ("rank_stage_selection_count", reply(dict(intent=self.intent, selected=[row] * 9))),
+            ("rank_stage_ambiguous_fields", reply(dict(intent=self.intent, selected=[
+                dict(row, requirement_assessments=[])]))),
+            ("rank_stage_ambiguous_fields", reply(dict(intent=self.intent, selected=[
+                dict(row, checks=[dict(row["checks"][0], requirement_id="r2")])]))),
+            ("rank_stage_check_count", reply(dict(intent=self.intent, selected=[
+                dict(row, checks=row["checks"] * 3)]))),
+            ("rank_stage_no_usable_rows", reply(dict(intent=self.intent, selected=[None]))),
+        ]
+        for code, body in cases:
+            self.svc = self.fresh_service()
+            with self.subTest(code=code), patch.object(
+                    self.svc.client.chat.completions, "create", return_value=body) as create:
+                names, reasons = self.recommend()
+                self.assertIn(code, reasons)
+                self.assertEqual(names, [])
+                self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+                self.assertEqual(create.call_count, 1)
+            with self.respond(lambda refs: [self.row(0, refs[0])]) as good:
+                self.assertEqual(self.recommend(), (["Writerly"], []))
+                self.assertEqual(self.recommend(), (["Writerly"], []))
+                self.assertEqual(good.call_count, 1)
+
+    def test_bad_reference_counts_never_earn_credit_or_poison_recovery(self):
+        for status, count, reason in [
+            ("supported", 0, "missing"), ("partial", 0, "missing"),
+            ("unsupported", 0, "missing"), ("unknown", 1, "unknown"),
+            ("supported", 4, "excess"), ("partial", 4, "excess"),
+            ("unsupported", 4, "excess"),
+        ]:
+            self.svc = self.fresh_service()
+            with self.subTest(status=status, count=count):
+                def malformed(refs):
+                    row = self.row(0, refs[0], status=status)
+                    row["checks"][0]["refs"] = [refs[0]] * count
+                    return [row]
+                with self.respond(malformed) as request:
+                    names, reasons = self.recommend()
+                    self.assertEqual(names, [])
+                    self.assertIn("rank_stage_check_ref_count", reasons)
+                    self.assertIn("rank_stage_check_ref_" + reason, reasons)
+                    self.assertEqual(request.call_count, 1)
+                    self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
+                with self.respond(lambda refs: [self.row(0, refs[0])]) as recovery:
+                    self.assertEqual(self.recommend(), (["Writerly"], []))
+                    self.assertEqual(self.recommend(), (["Writerly"], []))
+                    self.assertEqual(recovery.call_count, 1)
+
+    def test_only_candidates_with_evidence_are_offered_or_accepted(self):
+        candidates = [self.svc._candidate_for_id(i, 1.0) for i in (0, 1)]
+        candidates[1]["evidence_claims"] = []
+        api.begin_degradation_tracking()
+        with self.respond(lambda refs: [self.row(1, refs[0]), self.row(0, refs[0])]) as create:
+            ranked, _ = self.svc._rank_with_llm(self.query, candidates, 8, workflow_rank=True)
+        self.assertEqual([row["id"] for row in ranked], [0])
+        self.assertEqual(api.current_degradation_reasons(), ["rank_invalid_candidates"])
+        request = create.call_args.kwargs
+        selected = request["response_format"]["json_schema"]["schema"]["properties"]["selected"]
+        self.assertEqual(selected["items"]["properties"]["id"]["enum"], [0])
+        self.assertEqual(selected["maxItems"], 1)
+        sent = json.loads(request["messages"][1]["content"].split("Choose from these candidates:\n")[1])
+        self.assertEqual([r["id"] for r in sent], [0])
+        api.begin_degradation_tracking()
+        with patch.object(self.svc.client.chat.completions, "create") as no_call:
+            ranked, _ = self.svc._rank_with_llm(self.query, candidates[1:], 8, workflow_rank=True)
+        no_call.assert_not_called()
+        self.assertEqual(ranked, [])
+        self.assertEqual(api.current_degradation_reasons(), ["rank_no_supported_claims"])
+
+    def test_omitted_and_explicit_unknowns_match_without_inventing_evidence(self):
+        for explicit in (True, False):
+            self.svc = self.fresh_service()
+            self.svc._workflow_schema_supported = not explicit
+            def selection(refs):
+                row = self.row(0, refs[0])
+                if explicit:
+                    row["checks"].append(dict(req="r2", status="unknown", refs=[]))
+                return [row]
+            with self.subTest(explicit=explicit), self.respond(selection) as create:
+                api.begin_degradation_tracking()
+                hit = self.svc.recommend(self.query, 40, 8, mode="stack")["hits"][0]
+                self.assertEqual(api.current_degradation_reasons(), [])
+                self.assertEqual(hit["requirement_assessments"][1],
+                                 dict(requirement_id="r2", status="unknown", evidence=[]))
+                self.assertEqual(create.call_count, 1)
+
+    def test_embedding_outage_cannot_turn_keyword_order_into_a_stage_ranking(self):
+        with patch.object(self.svc, "embed", side_effect=TimeoutError("sensitive")):
+            names, reasons = self.recommend()
+            self.assertEqual(names, [])
+            self.assertEqual(reasons, ["embedding_unavailable_keyword_recommendation"])
+            self.assertEqual(self.svc.recommend_cache.stats()["entries"], 0)
 
     def test_unproven_shortlist_is_marked_degraded_not_cached_as_a_success(self):
         with self.respond(lambda refs: [self.row(0, refs[1])]) as create:

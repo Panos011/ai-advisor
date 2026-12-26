@@ -154,7 +154,8 @@ class RankingTests(TestCase):
         api.begin_degradation_tracking()
         api._expand_stage_rank(data)
         self.assertEqual([item["id"] for item in data["selected"]], [3, 4, 5, 6, 7])
-        self.assertEqual(api.current_degradation_reasons(), ["rank_stage_check_ref_count"])
+        self.assertEqual(api.current_degradation_reasons(),
+                         ["rank_stage_check_ref_count", "rank_stage_check_ref_missing"])
 
     def test_stage_schema_constrains_requirements_and_selection_boundaries(self):
         svc = service("stage_v1")
@@ -174,7 +175,15 @@ class RankingTests(TestCase):
         self.assertEqual(citation["required"], ["req", "status", "refs"])
         self.assertEqual(citation["properties"]["req"], requirement["properties"]["id"])
         self.assertEqual(citation["properties"]["refs"]["items"]["type"], "string")
-        self.assertEqual(citation["properties"]["status"]["enum"], ["supported", "partial", "unsupported", "unknown"])
+        self.assertEqual(citation["properties"]["status"]["enum"], ["supported", "partial", "unsupported"])
+        self.assertEqual(citation["properties"]["refs"]["minItems"], 1)
+        self.assertEqual(citation["properties"]["refs"]["maxItems"], 3)
+        self.assertNotIn("Unknown uses []", request["messages"][0]["content"])
+        self.assertIn("omit the check", request["messages"][0]["content"])
+        # The chat and non-stage contracts have not lost their explicit unknown.
+        regular = api.WORKFLOW_RANK_SCHEMA["properties"]["selected"]["items"]["properties"]
+        self.assertIn("unknown", regular["checks"]["items"]["properties"]["status"]["enum"])
+        self.assertNotIn("minItems", regular["checks"]["items"]["properties"]["refs"])
         self.assertNotIn("toolID:checks", request["messages"][0]["content"])
         original = api.WORKFLOW_EVIDENCE_SCHEMA["properties"]["intent"]["properties"]
         self.assertNotIn("enum", original["requirements"]["items"]["properties"]["id"])
