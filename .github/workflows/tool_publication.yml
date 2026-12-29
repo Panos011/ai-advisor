@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 35
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
 
     steps:
       - name: Checkout
@@ -54,7 +53,7 @@ jobs:
       - name: Install publication dependencies
         if: steps.payload.outputs.needs_sync == 'true'
         run: |
-          pip install -r requirements.runtime.txt pandas firebase-admin
+          pip install -r requirements.runtime.txt pandas
 
       - name: Apply publication and rebuild retrieval indexes
         if: steps.payload.outputs.needs_sync == 'true'
@@ -78,20 +77,12 @@ jobs:
             echo "Advisor dataset already matches this publication."
           fi
 
+      # Publication status is reconciled privately against the serving index.
+      # This workflow must still fail if that index never reaches production.
       - name: Verify the rebuilt index reached production
-        id: production
         if: steps.payload.outputs.needs_sync == 'true'
         run: |
           python Wait_For_Advisor_Deploy.py \
             --manifest index/index_manifest.json \
             --timeout 1200 \
             --initial-delay 60
-
-      - name: Settle CommAI publication readiness
-        if: always() && steps.payload.outputs.needs_sync == 'true'
-        run: |
-          pip install firebase-admin
-          python Advisor_Publication_Callback.py \
-            --payload /tmp/publication_payload.json \
-            --outcome "${{ steps.production.outcome }}" \
-            --error "Advisor dataset rebuild or production verification failed. Inspect GitHub run ${{ github.run_id }}."
