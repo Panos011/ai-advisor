@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: advisor-dataset-writes
@@ -17,17 +17,20 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    env:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    permissions:
+      contents: write
+    outputs:
+      needs_sync: ${{ steps.payload.outputs.needs_sync }}
+      catalog_version: ${{ steps.payload.outputs.catalog_version }}
+      production: ${{ steps.production.outcome }}
+      verified_sha: ${{ steps.production.outputs.sha }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          lfs: false
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
 
@@ -36,13 +39,10 @@ jobs:
         env:
           CLIENT_PAYLOAD: ${{ github.event_name == 'repository_dispatch' && toJson(github.event.client_payload) || '' }}
         run: |
+          test "$GITHUB_REF" = refs/heads/main || { echo "::error::Publish only from main."; exit 1; }
           python Catalog_Publication_Poll.py \
             --payload /tmp/publication_payload.json \
             --github-output "$GITHUB_OUTPUT"
-
-      - name: Normalise the private embedding credential
-        if: steps.payload.outputs.needs_sync == 'true'
-        run: python Normalise_Workflow_Key.py
 
       - name: Download the canonical dataset
         if: steps.payload.outputs.needs_sync == 'true'
@@ -52,8 +52,13 @@ jobs:
 
       - name: Install publication dependencies
         if: steps.payload.outputs.needs_sync == 'true'
-        run: |
-          pip install -r requirements.runtime.txt pandas
+        run: python -m pip install -r requirements.runtime.txt pandas
+
+      - name: Normalise the private embedding credential
+        if: steps.payload.outputs.needs_sync == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python Normalise_Workflow_Key.py
 
       - name: Apply publication and rebuild retrieval indexes
         if: steps.payload.outputs.needs_sync == 'true'
@@ -70,19 +75,77 @@ jobs:
           git add AI_tools.csv Clean_AI_tools.csv Embeddings_AI_tools.csv index/
           if ! git diff --cached --quiet; then
             git commit -m "Publish CommAI catalogue to Advisor"
-            git fetch origin main
-            git rebase origin/main || git rebase --abort
-            git push origin main
+            # Reject concurrent updates instead of deploying an unverified merge.
+            git push origin HEAD:refs/heads/main
           else
             echo "Advisor dataset already matches this publication."
           fi
 
-      # Publication status is reconciled privately against the serving index.
-      # This workflow must still fail if that index never reaches production.
-      - name: Verify the rebuilt index reached production
-        if: steps.payload.outputs.needs_sync == 'true'
+      # A previous run may have pushed and deployed, then failed its callback.
+      - name: Verify both production indexes, including on callback retries
+        id: production
+        env:
+          INITIAL_DELAY: ${{ steps.payload.outputs.needs_sync == 'true' && '60' || '0' }}
         run: |
           python Wait_For_Advisor_Deploy.py \
             --manifest index/index_manifest.json \
             --timeout 1200 \
-            --initial-delay 60
+            --initial-delay "$INITIAL_DELAY"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  settle:
+    needs: publish
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.publish.outputs.needs_sync == 'true' || needs.publish.outputs.production == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout the callback only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Advisor_Publication_Callback.py
+          sparse-checkout-cone-mode: false
+
+      - name: Read the verified tool IDs and catalogue timestamp
+        if: needs.publish.outputs.production == 'success' && needs.publish.outputs.catalog_version != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.publish.outputs.verified_sha }}
+          path: verified
+          persist-credentials: false
+          sparse-checkout: |
+            index/index_manifest.json
+            index/meta.jsonl
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+
+      - name: Install the Firestore client
+        run: python -m pip install google-cloud-firestore==2.34.3
+
+      - name: Authenticate the callback with Google Cloud
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          project_id: ai-discovery-platform
+          workload_identity_provider: ${{ vars.ADVISOR_PUBLICATION_WIF_PROVIDER }}
+
+      - name: Settle CommAI publication readiness
+        env:
+          CATALOG_VERSION: ${{ needs.publish.outputs.catalog_version }}
+          OUTCOME: ${{ needs.publish.result == 'success' && needs.publish.outputs.production == 'success' && 'success' || 'failure' }}
+        run: |
+          python Advisor_Publication_Callback.py \
+            --event "$GITHUB_EVENT_PATH" \
+            --catalog-version "$CATALOG_VERSION" \
+            --index verified/index \
+            --outcome "$OUTCOME" \
+            --error "Advisor dataset rebuild or production verification failed. Inspect GitHub run $GITHUB_RUN_ID."
