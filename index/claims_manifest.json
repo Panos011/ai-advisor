@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "emb_model": "text-embedding-3-small",
-  "claims": 12643,
-  "tools": 2112,
+  "claims": 12649,
+  "tools": 2113,
   "dim": 1536,
   "max_claims_per_tool": 6,
   "source_meta": "index/meta.jsonl",
-  "built_at": "2026-12-29T23:37:11+00:00"
+  "built_at": "2027-01-01T18:24:45+00:00"
 }
