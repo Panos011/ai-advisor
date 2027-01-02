@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "emb_model": "text-embedding-3-small",
-  "rows": 2114,
+  "rows": 2112,
   "dim": 1536,
   "source_csv": "Embeddings_AI_tools.csv",
-  "built_at": "2027-01-02T00:24:08+00:00",
+  "built_at": "2027-01-02T10:24:18+00:00",
   "catalog_version": "f7a5d249a6b0bac1",
   "catalog_generated_at": "2027-01-02T00:14:58.952Z"
 }

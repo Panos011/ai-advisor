@@ -1,1 +1,26 @@
-[]
+[
+  {
+    "toolId": "apex",
+    "action": "permanent_delete",
+    "nameKey": "apex",
+    "domainKey": "apexhq.ai"
+  },
+  {
+    "toolId": "audyo",
+    "action": "permanent_delete",
+    "nameKey": "audyo",
+    "domainKey": "audyo.ai"
+  },
+  {
+    "toolId": "niomake",
+    "action": "soft_delete",
+    "nameKey": "niomake",
+    "domainKey": "niomake.com"
+  },
+  {
+    "toolId": "thinkforce",
+    "action": "soft_delete",
+    "nameKey": "thinkforce",
+    "domainKey": "thinkforce.ai"
+  }
+]
