@@ -177,7 +177,9 @@ def apply_backfill(backfill, path=DATASET):
     expected_count = int(backfill.get("toolCount") or 0)
     if expected_count and len(catalog["tools"]) != expected_count:
         raise ValueError("Downloaded catalogue count does not match the dispatch.")
-    blocked = build_match_keys(load_blocklist())
+    removals = load_blocklist()
+    blocked = build_match_keys(removals)
+    removed_ids = {d.get("toolId") for d in removals if d.get("toolId")}
     existing_rows = read_rows(path)
     by_id = {}
     legacy_by_name = {}
@@ -199,9 +201,9 @@ def apply_backfill(backfill, path=DATASET):
         if not row["Name"] or not row["Description"]:
             raise ValueError("Every published tool needs a name and description.")
         blocked_by = row_match(row, blocked)
-        if blocked_by:
+        if row["Tool_ID"] in removed_ids or blocked_by:
             raise ValueError(
-                f"Published tool {row['Name']} is still blocked by {blocked_by}."
+                f"Published tool conflicts with a removal by {blocked_by or 'tool ID'}."
             )
         if not row["Tool_ID"] or row["Tool_ID"] in seen_ids:
             raise ValueError("Published catalogue has a missing or duplicate tool id.")
@@ -219,10 +221,23 @@ def apply_backfill(backfill, path=DATASET):
     # Advisor options. Preserve them unless a published row matched them. Rows
     # with Tool_ID are catalogue-managed, so an absent ID means the tool was
     # archived and must disappear from Advisor on this rebuild.
-    rows.extend(
-        existing for index, existing in enumerate(existing_rows)
-        if index not in consumed_existing and not clean(existing.get("Tool_ID"))
-    )
+    for index, existing in enumerate(existing_rows):
+        if index in consumed_existing or clean(existing.get("Tool_ID")):
+            continue
+        if row_match(existing, blocked):
+            # Never discard a similarly named tool on a different domain.
+            from Blocklist import normalize_name
+
+            name = normalize_name(existing.get("Name"))
+            domain = website_domain(existing.get("Tool_link"))
+            if any(
+                (entry.get("domainKey") or entry.get("nameKey"))
+                and (not entry.get("domainKey") or domain == entry["domainKey"])
+                and (not entry.get("nameKey") or name == entry["nameKey"])
+                for entry in removals
+            ):
+                continue
+        rows.append(existing)
     write_rows(rows, path)
     return len(rows)
 
