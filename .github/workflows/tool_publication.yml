@@ -14,7 +14,37 @@ concurrency:
   group: advisor-dataset-writes
 
 jobs:
+  removals:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      snapshot: ${{ steps.read.outputs.removals }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Advisor_Removals.py
+            Blocklist.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - run: python -m pip install google-cloud-firestore==2.34.3
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          project_id: ai-discovery-platform
+          workload_identity_provider: ${{ vars.ADVISOR_PUBLICATION_WIF_PROVIDER }}
+      - name: Project current removals without operator or archive fields
+        id: read
+        run: python Advisor_Removals.py
+
   publish:
+    needs: removals
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -37,10 +67,10 @@ jobs:
       - name: Prepare the newest catalogue publication
         id: payload
         env:
-          CLIENT_PAYLOAD: ${{ github.event_name == 'repository_dispatch' && toJson(github.event.client_payload) || '' }}
+          REMOVAL_SNAPSHOT: ${{ needs.removals.outputs.snapshot }}
         run: |
           test "$GITHUB_REF" = refs/heads/main || { echo "::error::Publish only from main."; exit 1; }
-          python Catalog_Publication_Poll.py \
+          python Catalog_Publication_Poll.py --reconcile-removals \
             --payload /tmp/publication_payload.json \
             --github-output "$GITHUB_OUTPUT"
 
@@ -72,7 +102,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add AI_tools.csv Clean_AI_tools.csv Embeddings_AI_tools.csv index/
+          git add AI_tools.csv Clean_AI_tools.csv Embeddings_AI_tools.csv deleted_tools.json index/
           if ! git diff --cached --quiet; then
             git commit -m "Publish CommAI catalogue to Advisor"
             # Reject concurrent updates instead of deploying an unverified merge.
@@ -122,6 +152,7 @@ jobs:
           sparse-checkout: |
             index/index_manifest.json
             index/meta.jsonl
+            deleted_tools.json
           sparse-checkout-cone-mode: false
 
       - name: Set up Python

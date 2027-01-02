@@ -1,10 +1,4 @@
-"""Prepare a catalogue backfill when CommAI has published a new version.
-
-This is the recovery half of the publication pipeline. Firebase still sends an
-instant GitHub event when its credential is healthy, but this poller reads the
-public catalogue pointer directly, so an expired dispatch credential cannot
-leave newly published tools missing from Advisor indefinitely.
-"""
+"""Prepare a verified public catalogue rebuild for event-driven and scheduled runs."""
 
 import argparse
 import json
@@ -114,9 +108,17 @@ def main():
     parser.add_argument("--payload", required=True)
     parser.add_argument("--state", default=DEFAULT_STATE)
     parser.add_argument("--github-output", default=os.getenv("GITHUB_OUTPUT"))
+    parser.add_argument("--reconcile-removals", action="store_true")
     args = parser.parse_args()
 
-    dispatch_payload = os.getenv("CLIENT_PAYLOAD", "").strip()
+    # In production every trigger reads the same canonical catalogue. No
+    # untrusted event payload may bypass the active-tool or blocklist checks.
+    removals_changed = False
+    if args.reconcile_removals:
+        from Advisor_Removals import reconcile
+
+        removals_changed = reconcile(json.loads(os.environ["REMOVAL_SNAPSHOT"]))
+    dispatch_payload = "" if args.reconcile_removals else os.getenv("CLIENT_PAYLOAD", "").strip()
     if dispatch_payload and dispatch_payload not in {"null", "{}"}:
         payload = json.loads(dispatch_payload)
         if not isinstance(payload, dict):
@@ -131,7 +133,7 @@ def main():
 
     metadata = fetch_catalog_metadata()
     current_version = read_applied_version(args.state)
-    needs_sync = metadata["version"] != current_version
+    needs_sync = removals_changed or metadata["version"] != current_version
     Path(args.payload).write_text(
         json.dumps(build_backfill_payload(metadata)), encoding="utf-8"
     )
@@ -140,7 +142,9 @@ def main():
     )
     append_github_output(args.github_output, "source", "catalogue_poll")
     append_github_output(args.github_output, "catalog_version", metadata["version"])
-    if needs_sync:
+    if removals_changed:
+        print("Advisor removal list changed. Rebuilding retrieval.")
+    elif needs_sync:
         print(
             "CommAI catalogue changed from "
             f"{current_version or 'unrecorded'} to {metadata['version']}."

@@ -32,17 +32,21 @@ def requested_before_catalog(data, catalog_generated_at):
     return requested <= cutoff
 
 
-def covered_by_catalog(collection_name, document, cutoff, tool_ids):
-    if not requested_before_catalog(document.to_dict(), cutoff):
+def covered_by_catalog(collection_name, document, cutoff, tool_ids, blocked_ids, version):
+    data = document.to_dict()
+    # Rebuilding identical content does not change the deployed timestamp.
+    # An exact version match also covers later requests for that content.
+    same_version = version and data.get("catalogVersion") == version
+    if not same_version and not requested_before_catalog(data, cutoff):
         return False
     if collection_name == "advisorDatasetUpserts":
         return document.id in tool_ids
     if collection_name == "advisorDatasetDeletions":
-        return document.id not in tool_ids
+        return document.id not in tool_ids and document.id in blocked_ids
     return False
 
 
-def settle_pending_publications(db, backfill, tool_ids):
+def settle_pending_publications(db, backfill, tool_ids, blocked_ids):
     """Settle queue records provably covered by the deployed catalogue."""
     from google.cloud.firestore_v1.base_query import FieldFilter
     from google.cloud import firestore
@@ -63,8 +67,10 @@ def settle_pending_publications(db, backfill, tool_ids):
         query = db.collection(collection_name).where(
             filter=FieldFilter("syncStatus", "==", "pending")
         )
-        for document in query.select(["requestedAt"]).stream():
-            if covered_by_catalog(collection_name, document, cutoff, tool_ids):
+        for document in query.select(["requestedAt", "catalogVersion"]).stream():
+            if covered_by_catalog(
+                collection_name, document, cutoff, tool_ids, blocked_ids, version
+            ):
                 pending.append(document)
 
     backfills = db.collection("advisorDatasetBackfills").where(
@@ -95,6 +101,15 @@ def verified_index(directory):
     return manifest, set(filter(None, ids))
 
 
+def verified_blocklist(path):
+    """Read the blocklist checked out from the same commit as the verified index."""
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ValueError("Invalid verified blocklist.")
+    # Legacy name-only entries cannot establish deletion of a specific ID.
+    return {e["toolId"] for e in entries if isinstance(e.get("toolId"), str) and e["toolId"]}
+
+
 def publication_payload(event, catalog_version, verified, succeeded):
     """Use only the dispatch target or the exact catalogue verified in production."""
     if not catalog_version:
@@ -122,7 +137,7 @@ def publication_payload(event, catalog_version, verified, succeeded):
     return {"backfill": backfill}
 
 
-def record_outcome(db, payload, succeeded, error, timestamp, tool_ids=None):
+def record_outcome(db, payload, succeeded, error, timestamp, tool_ids=None, blocked_ids=None):
     collection, document_id = target(payload)
     if not isinstance(document_id, str) or not document_id.strip() or "/" in document_id:
         raise ValueError("Cannot identify the publication callback target.")
@@ -141,12 +156,12 @@ def record_outcome(db, payload, succeeded, error, timestamp, tool_ids=None):
         previous = reference.get().to_dict() or {}
         version = backfill["catalogVersion"]
         cutoff = backfill.get("catalogGeneratedAt")
-        if tool_ids is None:
-            raise ValueError("No verified tool IDs for catalogue settlement.")
+        if tool_ids is None or blocked_ids is None:
+            raise ValueError("Verified index and blocklist required for catalogue settlement.")
         # Check again even with a receipt: a backfill for the same version
         # can arrive later. Write the receipt only after all batches commit.
-        settled = settle_pending_publications(db, backfill, tool_ids)
-        print(f"Settled {settled} older publication queue records.")
+        settled = settle_pending_publications(db, backfill, tool_ids, blocked_ids)
+        print(f"Settled {settled} covered publication queue records.")
         if (
             previous.get("syncStatus") == "synced"
             and previous.get("settledByCatalogVersion") == version
@@ -170,9 +185,10 @@ def main():
     parser.add_argument("--error", default="")
     args = parser.parse_args()
     succeeded = args.outcome == "success"
-    verified, tool_ids = {}, None
+    verified, tool_ids, blocked_ids = {}, None, None
     if args.catalog_version and succeeded:
         verified, tool_ids = verified_index(args.index)
+        blocked_ids = verified_blocklist(args.index.parent / "deleted_tools.json")
     with open(args.event, encoding="utf-8") as handle:
         payload = publication_payload(
             json.load(handle), args.catalog_version, verified, succeeded,
@@ -182,7 +198,9 @@ def main():
     from google.cloud import firestore
 
     db = firestore.Client(project="ai-discovery-platform")
-    record_outcome(db, payload, succeeded, args.error, firestore.SERVER_TIMESTAMP, tool_ids)
+    record_outcome(
+        db, payload, succeeded, args.error, firestore.SERVER_TIMESTAMP, tool_ids, blocked_ids
+    )
 
 
 if __name__ == "__main__":
